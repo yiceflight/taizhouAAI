@@ -18,6 +18,7 @@ function fixture({ tabs = [], outside = [], stored = {}, busy = false } = {}) {
   const state = { time: 1_000_000_000, closed: [], reloaded: [], busy, online: true };
   const grouped = new Map(tabs.map(tab => [tab.id, { ...tab }]));
   const elsewhere = new Set(outside);
+  const listeners = new Set();
   const chrome = {
     storage: { local: {
       get: async key => key == null ? { ...stored } : { [key]: stored[key] },
@@ -26,9 +27,14 @@ function fixture({ tabs = [], outside = [], stored = {}, busy = false } = {}) {
     } },
     tabs: {
       query: async () => [...grouped.values()],
-      get: async id => { if (!grouped.has(id)) throw new Error('No tab'); return grouped.get(id); },
-      remove: async id => { if (!grouped.delete(id)) throw new Error('No tab'); state.closed.push(id); },
-      reload: async id => { state.reloaded.push(id); },
+      getInGroup: async id => grouped.get(id),
+      removeInGroup: async (id, accept) => {
+        const tab = grouped.get(id);
+        if (!tab || !accept(tab)) return false;
+        grouped.delete(id); state.closed.push(id); return true;
+      },
+      onUpdated: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) },
+      reload: async id => { state.reloaded.push(id); for (const fn of listeners) fn(id, { status: 'loading' }); },
     },
   };
   const transient = new Set();
@@ -53,29 +59,31 @@ test('a submitted flight page is closed after the grace period while its claim s
   assert.ok(f.grouped.has(6));
 });
 
-test('the page the operator is looking at stays until the flight is long over', async () => {
+test('the page the operator is looking at is kept until they leave it', async () => {
   const id = event(2);
   const f = fixture({ tabs: [{ id: 5, url: PLAN_URL, active: true }], stored: { [`flight-${id}`]: 5 } });
   f.stored[`flight-submit-${id}`] = { attemptedAt: f.state.time };
   f.advance(LIMITS.flightIdle - 1);
   assert.deepEqual((await f.janitor.sweep()).closed, []);
   f.advance(1);
+  assert.deepEqual((await f.janitor.sweep()).closed, []);
+  f.grouped.get(5).active = false;
   assert.deepEqual((await f.janitor.sweep()).closed, [5]);
 });
 
-test('an unsubmitted draft the client still polls is never closed', async () => {
+test('a draft remains open even after polling stops; its saved event ID cannot prove current form ownership', async () => {
   const id = event(3);
   const f = fixture({ tabs: [{ id: 5, url: DRAFT }], stored: { [`flight-${id}`]: 5 } });
-  for (let elapsed = 0; elapsed < LIMITS.draftIdle * 2; elapsed += 20000) {
+  for (let elapsed = 0; elapsed < 120 * MINUTE; elapsed += 20000) {
     f.advance(20000);
     await f.janitor.touchFlight(id);
     if (elapsed % (5 * MINUTE) === 0) assert.deepEqual((await f.janitor.sweep()).closed, []);
   }
-  f.advance(LIMITS.draftIdle - MINUTE);
+  f.advance(60 * MINUTE);
   assert.deepEqual((await f.janitor.sweep()).closed, []);
   f.advance(2 * MINUTE);
-  assert.deepEqual((await f.janitor.sweep()).closed, [5]);
-  assert.deepEqual(f.stored, {});
+  assert.deepEqual((await f.janitor.sweep({ startup: true })).closed, []);
+  assert.equal(f.stored[`flight-${id}`], 5);
 });
 
 test('time without the client does not count against a waiting draft', async () => {
@@ -85,10 +93,8 @@ test('time without the client does not count against a waiting draft', async () 
   f.state.online = false;
   for (let i = 0; i < 40; i++) { f.advance(5 * MINUTE); assert.deepEqual((await f.janitor.sweep()).closed, []); }
   f.state.online = true;
-  f.advance(LIMITS.monitorIdle);
-  assert.deepEqual((await f.janitor.sweep()).closed, [6]);
-  f.advance(LIMITS.draftIdle - LIMITS.monitorIdle);
-  assert.deepEqual((await f.janitor.sweep()).closed, [5]);
+  f.advance(60 * MINUTE);
+  assert.deepEqual((await f.janitor.sweep()).closed, []);
 });
 
 test('a page from an older extension gets a fresh clock instead of closing a live draft', async () => {
@@ -99,12 +105,17 @@ test('a page from an older extension gets a fresh clock instead of closing a liv
   });
   assert.deepEqual((await f.janitor.sweep({ startup: true })).closed, []);
   assert.equal(f.stored[`flight-seen-${live}`], f.state.time);
-  // A failed submission keeps its draft so the platform's reason can be read,
-  // but only while the client still asks about that event.
+  // Even a stored submission claim does not establish that the current
+  // draft is the same form or that the operator is finished with it.
   f.advance(LIMITS.flightIdle);
   await f.janitor.touchFlight(live);
-  assert.deepEqual((await f.janitor.sweep()).closed, [6]);
+  assert.deepEqual((await f.janitor.sweep()).closed, []);
   assert.ok(f.stored[`flight-submit-${failed}`]);
+  f.grouped.get(6).url = PLAN_URL;
+  f.grouped.get(6).pendingUrl = DRAFT;
+  assert.deepEqual((await f.janitor.sweep({ startup: true })).closed, []);
+  delete f.grouped.get(6).pendingUrl;
+  assert.deepEqual((await f.janitor.sweep()).closed, [6]);
 });
 
 test('records of closed pages are removed and activity is not recorded for them', async () => {
@@ -148,12 +159,15 @@ test('leftover background pages close after ten idle minutes; other pages are un
   assert.deepEqual((await f.janitor.sweep()).closed, [12]);
 });
 
-test('worker start closes leftovers at once, including abandoned drafts', async () => {
+test('worker start closes idle leftovers and preserves unowned drafts or in-progress navigations', async () => {
   const f = fixture({
-    tabs: [{ id: 1, url: PLAN_URL }, { id: 2, url: PLAN_URL }, { id: 3, url: DRAFT }, { id: 4, url: MEDIA, active: true }],
+    tabs: [{ id: 1, url: PLAN_URL }, { id: 2, url: PLAN_URL }, { id: 3, url: DRAFT }, { id: 4, url: MEDIA, active: true }, { id: 5, url: PLAN_URL, pendingUrl: DRAFT }],
     stored: { weatherTabId: 1 },
   });
-  assert.deepEqual((await f.janitor.sweep({ startup: true })).closed, [2, 3]);
+  assert.deepEqual((await f.janitor.sweep({ startup: true })).closed, [2]);
+  f.advance(60 * MINUTE);
+  assert.deepEqual((await f.janitor.sweep()).closed, []);
+  assert.ok(f.grouped.has(3) && f.grouped.has(5));
 });
 
 test('one plan list is left for site health until a dedicated page exists', async () => {
@@ -164,14 +178,12 @@ test('one plan list is left for site health until a dedicated page exists', asyn
   assert.deepEqual((await f.janitor.sweep({ startup: true })).closed, [2]);
 });
 
-test('the status page closes once no flight has been polled for half an hour', async () => {
-  const f = fixture({ tabs: [{ id: 3, url: PLAN_URL }], stored: { 'flight-monitor-tab': 3 } });
-  await f.janitor.touchMonitor();
-  f.advance(LIMITS.monitorIdle - 1);
+test('startup and idle sweeps protect the legacy status tab until ownership migration', async () => {
+  const f = fixture({ tabs: [{ id: 3, url: PLAN_URL }], stored: { 'flight-monitor-tab': 3, 'flight-task-sync-tab': 3 } });
+  await f.janitor.sweep({ startup: true });
+  f.advance(60 * MINUTE);
   assert.deepEqual((await f.janitor.sweep()).closed, []);
-  f.advance(1);
-  assert.deepEqual((await f.janitor.sweep()).closed, [3]);
-  assert.deepEqual(f.stored, {});
+  assert.ok(f.grouped.has(3));
 });
 
 test('nothing is closed while a flight plan or chart job is running', async () => {
@@ -181,50 +193,41 @@ test('nothing is closed while a flight plan or chart job is running', async () =
   assert.equal(f.grouped.size, 2);
 });
 
-test('a failed read reloads only the dedicated plan list, once per cooldown', async () => {
-  const f = fixture({ tabs: [{ id: 3, url: PLAN_URL }, { id: 4, url: MEDIA }], stored: { 'flight-task-sync-tab': 3, 'flight-monitor-tab': 4 } });
-  assert.equal(await f.janitor.recover('dji-tasks', '司空登录已失效，请在 Chrome 完成登录后刷新任务'), false);
-  assert.equal(await f.janitor.recover('dji-tasks', '司空任务列表尚未加载完成，请稍后刷新任务'), true);
-  assert.equal(await f.janitor.recover('dji-tasks', '后台页面读取超时，请检查网站或网络后重试'), false);
-  f.advance(LIMITS.reloadCooldown);
-  assert.equal(await f.janitor.recover('dji-tasks', '后台页面读取超时，请检查网站或网络后重试'), true);
-  // The status page was navigated away from the plan list: leave it alone.
-  assert.equal(await f.janitor.recover('dji-status', '司空状态查询未完成，请稍后重试；未推断任务结束'), false);
-  assert.equal(await f.janitor.recover('dji-weather', '后台页面读取超时'), false);
-  assert.deepEqual(f.state.reloaded, [3, 3]);
-});
-
-test('user drafts are only treated as leftovers at worker start', () => {
+test('draft pages do not qualify for unowned background cleanup', () => {
   assert.equal(backgroundPage(DRAFT), false);
-  assert.equal(backgroundPage(DRAFT, { drafts: true }), true);
   assert.equal(backgroundPage('https://fh.dji.com/login'), false);
   assert.equal(backgroundPage('https://aai.airins.cn/sniff/Realtime'), false);
 });
 
 const worker = readFileSync(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
 const opener = worker.slice(worker.indexOf('async function openBusinessSite(url)'), worker.indexOf('async function bridgeTabs()'));
-test('opening a site reuses and refreshes the managed page instead of adding another', async () => {
+test('opening DJI goes through its one workspace and opening other sites preserves their managed behavior', async () => {
+  const other = 'https://aai.airins.cn/sniff';
   for (const capturing of [false, true]) {
     const calls = [];
-    const tabs = [{ id: 1, url: MEDIA }, { id: 2, url: PLAN_URL }, { id: 3, url: PLAN_URL }];
     const context = {
-      capturing, SITE_PATTERNS: [], allowedUrl: url => url.startsWith('https://fh.dji.com/'),
-      transientTabs: new Set(), reportTabs: new Map([['a', 2]]),
+      capturing, URL, PLAN_URL, SITE_PATTERNS: [], allowedUrl: url => [PLAN_URL, MEDIA, other].includes(url),
+      transientTabs: new Set([1]),
+      djiWorkspace: { acquire: async options => { calls.push(['workspace', options]); return { id: 3, windowId: 8 }; } },
       chrome: {
         tabs: {
-          query: async () => tabs,
+          query: async () => [{ id: 1, url: other }, { id: 2, url: other }],
           update: async (id, options) => { calls.push(['update', id, options]); return { id, windowId: 8 }; },
           reload: async id => { calls.push(['reload', id]); },
-          create: async options => { calls.push(['create', options.url]); return { id: 9, windowId: 8 }; },
+          create: async () => assert.fail('a second tab was created'),
         },
         windows: { update: async (id, options) => { calls.push(['focus', id, options]); } },
       },
     };
-    await vm.runInNewContext(`${opener}; openBusinessSite(${JSON.stringify(PLAN_URL)})`, context);
-    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['update', 3, { active: true }], ...(capturing ? [] : [['reload', 3]]), ['focus', 8, { focused: true }]]);
-    calls.length = 0;
-    await vm.runInNewContext(`${opener}; openBusinessSite('https://fh.dji.com/other')`, context);
-    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['create', 'https://fh.dji.com/other'], ['focus', 8, { focused: true }]]);
-    await assert.rejects(vm.runInNewContext(`${opener}; openBusinessSite('https://example.test/')`, context), /不支持/);
+    for (const url of [PLAN_URL, MEDIA]) {
+      await vm.runInNewContext(opener + '; openBusinessSite(' + JSON.stringify(url) + ')', context);
+      assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+        ['workspace', { role: 'open', url, active: true, resetUrl: true }], ['focus', 8, { focused: true }],
+      ]);
+      calls.length = 0;
+    }
+    await vm.runInNewContext(opener + '; openBusinessSite(' + JSON.stringify(other) + ')', context);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['update', 2, { active: true }], ...(capturing ? [] : [['reload', 2]]), ['focus', 8, { focused: true }]]);
+    await assert.rejects(vm.runInNewContext(opener + "; openBusinessSite('https://example.test/')", context), /不支持/);
   }
 });

@@ -12,7 +12,7 @@ function describe(error: unknown): Record<string, unknown> {
 // Summaries supplied by the caller. They describe the job being collected, not
 // the browser session, so no cookie, storage or page text is ever inspected.
 export type BrowserJobSummary = {
-  id?: number; type?: string; url?: string; status?: string; active?: boolean;
+  id?: number; session?: string; purpose?: string; type?: string; url?: string; status?: string; active?: boolean;
   windowId?: number; discarded?: boolean; frozen?: boolean;
 };
 

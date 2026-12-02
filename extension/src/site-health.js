@@ -225,8 +225,48 @@ export async function openAirinsForHealth(chrome, capture, timing = {}) {
   return openForHealth(chrome, capture, 'https://aai.airins.cn/sniff/HistoryCloud', '可飞', timing);
 }
 
-export async function openDjiForHealth(chrome, capture, timing = {}) {
-  return openForHealth(chrome, capture, PLAN_URL, '司空', timing);
+export async function openDjiForHealth(chrome, workspace, capture, timing = {}) {
+  await timing.progress?.('loading');
+  const state = await workspace.inspect();
+  const protectedPage = ['flight', 'media', 'manual'].includes(state?.role);
+  if (protectedPage && !state.tab) throw new Error('原司空工作页已关闭或移出托管分组');
+  // Inspect the existing route (including a login redirect). Verification must
+  // not replace a slow draft or interrupt a report's current photo directory.
+  const initial = state?.tab ?? await workspace.acquire({ role: 'health', url: PLAN_URL });
+  const now = timing.now || Date.now;
+  const pause = timing.pause || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const deadline = Math.min(now() + 20000, timing.deadline ?? Infinity);
+  const requireManaged = tab => {
+    if (!tab) throw new Error('司空工作页已关闭或移出托管分组');
+    return tab;
+  };
+  const scoped = { ...chrome, tabs: {
+    ...chrome.tabs,
+    get: async id => requireManaged(await chrome.tabs.getInGroup(id)),
+    update: async (id, options) => requireManaged(await chrome.tabs.updateInGroup(id, options, () => true)),
+  } };
+  while (now() < deadline) {
+    const tab = await chrome.tabs.getInGroup(initial.id);
+    if (!tab) throw new Error('司空工作页已关闭或移出托管分组');
+    if (tab.url && tab.url !== 'about:blank' && !tab.url.startsWith('https://fh.dji.com/')) throw new Error('司空验证页面来源不匹配');
+    if (!tab.pendingUrl && (tab.status === 'complete' || tab.discarded || tab.frozen)) {
+      const job = { type: 'site-health', djiWorkspace: true };
+      const draft = tab.url?.startsWith(PLAN_URL + '/create-plan');
+      const health = protectedPage || draft
+        ? await capture(tab.id, job)
+        : await captureHealth(scoped, (id, inner) => capture(id, { ...inner, djiWorkspace: true }), tab.id, {
+          ...timing, refreshFirst: false,
+          canReload: async () => {
+            const live = await workspace.inspect();
+            return live?.tab?.id === tab.id && live.tab.url === tab.url && !['flight', 'media', 'manual'].includes(live.role);
+          },
+        });
+      if (!health.url?.startsWith('https://fh.dji.com/')) throw new Error('司空验证页面来源不匹配');
+      return { ...health, tabId: tab.id };
+    }
+    await pause(250);
+  }
+  throw new Error('司空工作页仍在加载，请稍后验证');
 }
 
 export async function checkSiteHealth(getJiangsuApi = findJiangsuApi) {

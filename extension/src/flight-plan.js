@@ -161,11 +161,197 @@ export function readFlightSubmissionIssue(expectedUrl, expectedName) {
   return null;
 }
 
+export function matchesLegacyDraft(expectedUrl, name) {
+  if (location.href !== expectedUrl + '/create-plan' || typeof name !== 'string' || !name) return false;
+  const inputs = document.querySelectorAll('input[placeholder="请输入计划名称"]');
+  return inputs.length === 1 && inputs[0].value === name;
+}
+
 // Fixed project/recipe only. Preview always leaves the final confirmation intact.
 // Errors carry whether the sole submit click may have happened (`sent`), so a
 // caller can tell "nothing was submitted" from "the plan might exist".
 const stepError = (message, sent = false) => Object.assign(new Error(message), { sent });
 export { stepError };
+export async function eventFlightTab(workspace, eventId, tabId) {
+  if (!Number.isInteger(tabId)) return null;
+  const lease = await workspace.inspect();
+  return lease?.role === 'flight' && lease.key === eventId && lease.tab?.id === tabId ? lease.tab : null;
+}
+// Runs read-only in the exact project document before the worker starts a fill.
+export function findPlanEntry(expectedUrl) {
+  const draft = location.href === `${expectedUrl}/create-plan`;
+  if (!draft && location.href !== expectedUrl) throw new Error('司空页面不匹配，请登录后重试');
+  const selector = draft ? 'input[placeholder="请输入计划名称"]' : 'button,[role="button"],a';
+  const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  const entryLabel = e => (e.innerText || e.textContent || '').replace(/\s+/g, '') === '新建计划';
+  let controls = [...document.querySelectorAll(selector)].filter(e => (draft || entryLabel(e)) && visible(e));
+  if (!draft && !controls.length) {
+    // Older FlightHub revisions use a clickable wrapper with a plain text span.
+    controls = [...document.querySelectorAll('div,span')].filter(e => !e.closest('button,[role="button"],a,[type="submit"]')
+      && (e.textContent || '').replace(/\s+/g, '') === '新建计划' && visible(e) && entryLabel(e)
+      && ![...e.children].some(c => visible(c) && entryLabel(c)));
+  }
+  if (controls.length > 1) throw new Error(`${draft ? '计划名称' : '新建计划入口'}未唯一定位，已停止填写`);
+  const control = controls[0];
+  if (!control || control.disabled || control.readOnly || control.closest('[disabled],[aria-disabled="true"],[aria-hidden="true"],[inert]')
+      || getComputedStyle(control).pointerEvents === 'none') return null;
+  if (!draft && control.matches('[type="submit"]')) throw new Error('禁止触发提交控件');
+  return control;
+}
+// Return the smallest editable form containing the fields used by the recipe.
+export function findPlanForm(expectedUrl, name, requireEditable = true) {
+  if (location.href !== `${expectedUrl}/create-plan`) return null;
+  const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  const label = e => (e.innerText || e.textContent || '').replace(/\s+/g, '');
+  const inputs = [...document.querySelectorAll('input[placeholder="请输入计划名称"]')].filter(visible);
+  if (inputs.length > 1) throw new Error('计划名称未唯一定位，已停止填写');
+  const input = inputs[0];
+  if (!input) return null;
+  if (input.value && !/^新建计划\d*$/.test(input.value) && input.value !== name) throw new Error('页面存在其他计划草稿，未覆盖');
+  if (requireEditable && (input.disabled || input.readOnly)) return null;
+  for (let root = input.parentElement; root && root !== document.body && root !== document.documentElement; root = root.parentElement) {
+    const fields = [...root.querySelectorAll('*')].filter(visible);
+    if (!fields.some(e => label(e) === '任务类型') || !fields.some(e => label(e) === '媒体存储位置')) continue;
+    // Submission only rereads the already prepared form and verifies its values.
+    if (!requireEditable) return root;
+    const ordinary = fields.filter(e => label(e) === '普通任务' && ![...e.children].some(c => visible(c) && label(c) === '普通任务'));
+    if (ordinary.length > 1) throw new Error('普通任务未唯一定位，已停止填写');
+    if (!ordinary.length) return null;
+    const control = ordinary[0].closest('button,[role="button"]') || ordinary[0];
+    return control.disabled || control.closest('[disabled],[aria-disabled="true"],[inert]') ? null : root;
+  }
+  return null;
+}
+
+// This reference survives a worker restart but belongs to a single live SPA
+// document and visit to create-plan. A later draft can have the same URL/name.
+export function planDraftGuard(expectedUrl, eventId, start = false) {
+  const key = Symbol.for('taizhou.planDraft');
+  const draftUrl = expectedUrl + '/create-plan';
+  const previous = document[key];
+  if (start && previous && previous.eventId !== eventId && location.href === expectedUrl) {
+    previous.check();
+    if (!previous.valid) {
+      previous.dispose?.();
+      delete document[key];
+    }
+  }
+  if (start && !document[key] && location.href === expectedUrl) {
+    const state = { eventId, entered: false, valid: true, entryKey: null, form: null, operatorTouched: false };
+    document[key] = state;
+    const listeners = [];
+    const listen = (target, type, handle, capture = false) => {
+      target?.addEventListener?.(type, handle, capture);
+      listeners.push(() => target?.removeEventListener?.(type, handle, capture));
+    };
+    state.dispose = () => { for (const remove of listeners) remove(); };
+    const visit = (url, entryKey) => {
+      if (url === draftUrl) {
+        if (state.entered && state.entryKey && entryKey && state.entryKey !== entryKey) { state.valid = false; state.replaced = true; }
+        state.entered = true;
+        if (entryKey) state.entryKey = entryKey;
+      } else if (state.entered || url !== expectedUrl) { state.valid = false; state.replaced = state.entered; }
+    };
+    state.check = () => visit(location.href, globalThis.navigation?.currentEntry?.key);
+    listen(globalThis.navigation, 'currententrychange', state.check);
+    listen(globalThis, 'hashchange', e => {
+      if (e.oldURL === draftUrl && e.newURL !== draftUrl) { state.valid = false; state.replaced = true; }
+      visit(e.newURL);
+    });
+    listen(globalThis, 'pagehide', () => { state.valid = false; });
+    const touched = e => {
+      if (e.isTrusted && location.href === draftUrl && !e.target.closest?.('#taizhou-flight-review')
+          && (state.form?.contains(e.target) || e.target.closest?.('input,textarea,select,button,a,[role="button"],[role="switch"],[contenteditable="true"]'))) {
+        state.operatorTouched = true;
+      }
+    };
+    listen(document, 'beforeinput', touched, true);
+    listen(document, 'click', touched, true);
+    // The operator may confirm or cancel before FlightHub finishes navigating.
+    listen(document, 'click', e => {
+      if (!e.isTrusted) return;
+      const control = e.target.closest?.('button,[role="button"],[type="submit"],a') || e.target;
+      const label = (control.innerText || control.textContent || '').trim();
+      if (location.href === expectedUrl && label === '新建计划') state.valid = false;
+      if (location.href === draftUrl && /^(确定|确认|提交|取消|放弃)$/.test(label)) state.handled = true;
+    }, true);
+    listen(document, 'submit', e => {
+      if (e.isTrusted && location.href === draftUrl) state.handled = true;
+    }, true);
+  }
+  const guard = document[key];
+  if (!guard || guard.eventId !== eventId) return null;
+  guard.check();
+  return guard.valid && (!guard.form || guard.form.isConnected) ? guard : null;
+}
+
+// An explicit local cancel/finish can retire only our untouched draft. Check
+// and navigate in the same page turn so a replacement form cannot be lost.
+export function retirePlanDraft(expectedUrl, eventId, getGuard, readIssue) {
+  const guard = getGuard(expectedUrl, eventId);
+  if (!guard?.clicked || guard.handled || guard.operatorTouched !== false) return false;
+  if (location.href === expectedUrl && !guard.entered) {
+    guard.valid = false;
+    location.reload(); // Cancel an outstanding SPA transition after the entry click.
+    return true;
+  }
+  if (location.href !== expectedUrl + '/create-plan' || readIssue(expectedUrl)) return false;
+  guard.valid = false;
+  location.hash = '#/plan';
+  return true;
+}
+
+// A missing JS object after a reload does not prove that a different draft
+// was opened. Only an observed replacement or a distinct name proves it.
+export function draftDisposition(expectedUrl, eventId, expectedName) {
+  if (location.href !== expectedUrl + '/create-plan') return 'unknown';
+  const state = document[Symbol.for('taizhou.planDraft')];
+  state?.check();
+  const inputs = document.querySelectorAll('input[placeholder="请输入计划名称"]');
+  const name = inputs.length === 1 ? inputs[0].value : '';
+  const expected = expectedName || state?.name;
+  if ((state && state.eventId !== eventId) || state?.replaced ||
+      (!state && expected && name && name !== expected && !/^新建计划\d*$/.test(name))) return 'foreign';
+  return state?.valid && state.eventId === eventId && (state.operatorTouched || state.handled) ? 'operator' : 'unknown';
+}
+
+// An entry can disappear between the read-only probe and this evaluation.
+// Only an explicit false proves that the entry click was never attempted.
+export async function openPlanForm(expectedUrl, name, expiresAt, findEntry, findForm, eventId, mayEnter, getGuard) {
+  const check = () => {
+    if (location.href !== expectedUrl && location.href !== `${expectedUrl}/create-plan`) throw new Error('司空页面不匹配，请登录后重试');
+    if (Number.isFinite(expiresAt) && Date.now() >= expiresAt) throw new Error('司空预填请求已过期，已停止填写');
+  };
+  if (mayEnter && location.href === expectedUrl && Number.isFinite(expiresAt) && Date.now() >= expiresAt) return false;
+  check();
+  let guard;
+  if (mayEnter) {
+    if (location.href !== expectedUrl) throw new Error('原计划草稿归属已变化');
+    const entry = findEntry(expectedUrl);
+    if (!entry) return false;
+    guard = getGuard(expectedUrl, eventId, true);
+    if (!guard || guard.clicked) throw new Error('原计划草稿归属已变化');
+    guard.name = name;
+    guard.clicked = true;
+    entry.scrollIntoView({ block: 'nearest' });
+    entry.click();
+  }
+  const deadline = Date.now() + 60000;
+  while (true) {
+    check();
+    guard = getGuard(expectedUrl, eventId);
+    if (!guard || !guard.clicked || guard.handled) throw new Error('原计划草稿归属已变化');
+    const form = findForm(expectedUrl, name);
+    if (form) {
+      if (guard.form && guard.form !== form) throw new Error('原计划草稿归属已变化');
+      guard.form = form;
+      return true;
+    }
+    if (Date.now() >= deadline) throw new Error('司空预填加载超时：计划表单控件尚未就绪，已停止填写');
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+}
+
 // The function is serialised into the page, so helpers it closes over cannot
 // resolve to the extension's module scope. They travel as an explicit
 // parameter instead of through globals the page does not have.
@@ -182,6 +368,11 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   const begin = (label, ms) => { step = label; deadline = Date.now() + ms; };
   const check = () => {
     if (![expectedUrl, `${expectedUrl}/create-plan`].includes(location.href)) throw new Error('司空页面不匹配，请登录后重试');
+    if (helpers.getGuard) {
+      const guard = helpers.getGuard(expectedUrl, helpers.eventId);
+      if (!guard?.form || guard.handled) throw new Error('原计划草稿归属已变化');
+    }
+    if (Number.isFinite(helpers.expiresAt) && Date.now() >= helpers.expiresAt) throw new Error('司空预填请求已过期，已停止填写');
     if (Date.now() >= deadline) throw stepError(`${step}超时；已停止，请检查页面`);
   };
   try {
@@ -225,17 +416,10 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   const checked = e => e.matches('input') ? e.checked : e.getAttribute('aria-checked') === 'true' ? true : e.getAttribute('aria-checked') === 'false' ? false : null;
   const toggle = (e, value, label) => { const state = checked(e); if (state === null) throw new Error(`无法核对${label}状态`); if (state !== value) click(e); };
   const nameInputs = () => all('input[placeholder="请输入计划名称"]');
-  begin('打开计划表单', 20000);
-  if (!nameInputs().length) {
-    if (submit) throw new Error('原计划表单已关闭，未提交');
-    await wait(() => leaves('新建计划').length === 1, '新建计划入口'); choose('新建计划');
-    await wait(() => nameInputs().length === 1, '计划表单');
-  }
-  const nameInput = unique(nameInputs(), '计划名称');
-  if (nameInput.value && !/^新建计划\d*$/.test(nameInput.value) && nameInput.value !== name) throw new Error('页面存在其他计划草稿，未覆盖');
-  let form = nameInput.parentElement;
-  while (form && !(leaves('任务类型', form).length && leaves('媒体存储位置', form).length)) form = form.parentElement;
-  if (!form || form === document.body || form === document.documentElement) throw new Error('未能限定新建计划表单范围');
+  if (location.href !== `${expectedUrl}/create-plan`) throw new Error('原计划表单已关闭，未提交');
+  const form = helpers.findPlanForm(expectedUrl, name, !submit);
+  if (!form) throw new Error('原计划表单控件不可用，已停止填写');
+  if (helpers.getGuard && helpers.getGuard(expectedUrl, helpers.eventId)?.form !== form) throw new Error('原计划草稿归属已变化');
   begin('选择任务类型', 10000);
   if (!submit) choose('普通任务', form);
   // FlightHub creates a route copy when selecting it; its suffix is variable.
@@ -416,6 +600,7 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   check();
   const button = confirmation.closest('button,[role="button"]');
   if (!button || text(button) !== '确定' || button.disabled || button.getAttribute('aria-disabled') === 'true') throw new Error('最终确定按钮不可用，未提交');
+  if (helpers.getGuard && helpers.findPlanForm(expectedUrl, name, false) !== form) throw new Error('原计划草稿归属已变化');
   // This is the sole flight mutation. Never click a follow-up dialog or retry.
   // If Chrome tears the page down during the click, the caller must not be
   // told nothing was sent: the flag is set immediately before the mutation.

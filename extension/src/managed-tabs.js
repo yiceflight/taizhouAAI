@@ -11,8 +11,11 @@ export function createManagedChrome(api) {
   const sessionKey = 'managed-tab-group';
   const localKey = 'managed-tab-group-id';
   const stores = [api.storage.session, api.storage.local].filter(Boolean);
+  let rememberedGroupId;
   async function remember(id) {
+    if (id === rememberedGroupId) return;
     await Promise.all(stores.map(store => store.set({ [sessionKey]: id, [localKey]: id }).catch(() => {})));
+    rememberedGroupId = id;
   }
   async function savedGroupIds() {
     const values = await Promise.all(stores.map(store => store.get([sessionKey, localKey]).catch(() => ({}))));
@@ -40,7 +43,8 @@ export function createManagedChrome(api) {
   }
   async function group() {
     const groups = await matchingGroups();
-    const savedIds = await savedGroupIds();
+    const cached = groups.find(candidate => candidate.id === rememberedGroupId);
+    const savedIds = cached ? [cached.id] : await savedGroupIds();
     const saved = savedIds.map(id => groups.find(candidate => candidate.id === id)).find(Boolean);
     // Prefer a previously selected group; otherwise keep the oldest matching
     // group so a restart does not create another same-named group.
@@ -62,8 +66,29 @@ export function createManagedChrome(api) {
     await remember(id);
     return api.tabs.get(tab.id);
   }
+  async function inGroup(id) {
+    const target = await group();
+    if (!target) return null;
+    const tab = await api.tabs.get(id).catch(() => null);
+    return tab?.groupId === target.id ? tab : null;
+  }
   const tabs = {
     ...api.tabs,
+    // Looking up a saved event must never move a personal tab back into the group.
+    getInGroup: (id, activate = false) => serial(async () => {
+      const tab = await inGroup(id);
+      return tab && activate && !tab.active ? api.tabs.update(id, { active: true }) : tab;
+    }),
+    updateInGroup: (id, options, accept) => serial(async () => {
+      const tab = await inGroup(id);
+      return tab && accept(tab) ? api.tabs.update(id, options) : null;
+    }),
+    removeInGroup: (id, accept) => serial(async () => {
+      const tab = await inGroup(id);
+      if (!tab || !accept(tab)) return false;
+      await api.tabs.remove(id);
+      return true;
+    }),
     get: id => serial(async () => ensure(await api.tabs.get(id))),
     create: options => serial(async () => {
       const target = await group();

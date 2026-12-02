@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { createDjiWorkspace } from '../extension/src/dji-workspace.js';
 import { collectDjiWeather, openDjiWeather, WEATHER_URL, WEATHER_READ_TIMEOUT_MS } from '../extension/src/dji-weather.js';
 const now = Date.now();
 function fixture(change = {}) {
@@ -82,14 +83,43 @@ test('rejects business failure, missing current forecast and ambiguous component
   const dup=fixture();dup.context.document.querySelectorAll=()=>[{__vue__:dup.component},{__vue__:{...dup.component}}];
   await assert.rejects(dup.run(),/不唯一/);
 });
-test('background refresh only reloads its dedicated tab; never navigates user tabs',async()=>{
-  let saved,created=0,reloads=0,tab={id:7,url:WEATHER_URL,status:'complete'};
+function weatherWorkspace({ existing = false, onCreate, onReload } = {}) {
+  const saved = existing ? { weatherTabId: 7 } : {};
   const listeners = new Set();
-  const chrome={storage:{local:{get:async()=>({weatherTabId:saved}),set:async x=>{saved=x.weatherTabId;}}},tabs:{onUpdated:{addListener:fn=>listeners.add(fn),removeListener:fn=>listeners.delete(fn)},get:async()=>tab,create:async options=>{assert.equal(options.active,false);created++;return tab;},reload:async id=>{assert.equal(id,7);reloads++;setImmediate(()=>{for(const fn of listeners)fn(7,{status:'complete'});});}}};
-  const capture=async(id,job)=>{assert.equal(id,7);assert.equal(job.type,'dji-weather');return 'receipt';};
-  assert.equal(await openDjiWeather(chrome,capture),'receipt');
-  assert.equal(await openDjiWeather(chrome,capture),'receipt');
-  assert.equal(created,1);assert.equal(reloads,1);
+  const tab = { id: 7, url: WEATHER_URL, status: 'complete', active: false };
+  let present = existing, creates = 0, reloads = 0;
+  const updated = (id, change) => { for (const fn of listeners) fn(id, change); };
+  const chrome = {
+    storage: { local: {
+      get: async key => key === null ? { ...saved } : { [key]: saved[key] },
+      set: async values => Object.assign(saved, values),
+    } },
+    tabs: {
+      query: async () => present ? [tab] : [],
+      getInGroup: async id => present && id === tab.id ? { ...tab } : null,
+      create: async opts => {
+        assert.equal(opts.active, false); assert.equal(opts.url, WEATHER_URL);
+        creates++; present = true; onCreate?.(tab); return { ...tab };
+      },
+      onUpdated: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) },
+      reload: async id => {
+        assert.equal(id, tab.id); reloads++;
+        if (onReload) await onReload(tab, updated);
+        else setImmediate(() => updated(tab.id, { status: 'complete' }));
+      },
+    },
+  };
+  const restart = () => createDjiWorkspace(chrome);
+  return { tab, listeners, updated, restart, workspace: restart(), creates: () => creates, reloads: () => reloads };
+}
+
+test('cold weather reads create one work tab and refresh only that tab on later reads', async () => {
+  const f = weatherWorkspace();
+  const capture = async (id, job) => { assert.equal(id, 7); assert.equal(job.type, 'dji-weather'); return 'receipt'; };
+  assert.equal(await openDjiWeather(f.workspace, capture), 'receipt');
+  assert.equal(await openDjiWeather(f.restart(), capture), 'receipt');
+  assert.equal(f.creates(), 1);
+  assert.equal(f.reloads(), 1);
 });
 
 test('rejects device replacement during the forecast request', async () => {
@@ -99,41 +129,25 @@ test('rejects device replacement during the forecast request', async () => {
 });
 
 test('waits for the reloaded document even when tabs.get still reports the old document complete', async () => {
-  const listeners = new Set();
   let captures = 0, reloadStarted;
   const started = new Promise(resolve => { reloadStarted = resolve; });
-  const chrome = {
-    storage: { local: { get: async () => ({ weatherTabId: 7 }) } },
-    tabs: {
-      get: async () => ({ id: 7, url: WEATHER_URL, status: 'complete' }),
-      reload: async () => { reloadStarted(); },
-      onUpdated: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) },
-    },
-  };
-  const pending = openDjiWeather(chrome, async () => { captures++; return 'fresh'; });
+  const f = weatherWorkspace({ existing: true, onReload: () => reloadStarted() });
+  const pending = openDjiWeather(f.workspace, async () => { captures++; return 'fresh'; });
   await started;
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(captures, 0);
-  for (const fn of listeners) fn(8, { status: 'complete' });
+  f.updated(8, { status: 'complete' });
   assert.equal(captures, 0);
-  for (const fn of listeners) fn(7, { status: 'complete' });
+  f.updated(7, { status: 'complete' });
   assert.equal(await pending, 'fresh');
   assert.equal(captures, 1);
-  assert.equal(listeners.size, 0);
+  assert.equal(f.listeners.size, 0);
 });
 
 test('cleans up the page listener when reload fails', async () => {
-  const listeners = new Set();
-  const chrome = {
-    storage: { local: { get: async () => ({ weatherTabId: 7 }) } },
-    tabs: {
-      get: async () => ({ id: 7, url: WEATHER_URL, status: 'complete' }),
-      reload: async () => { throw new Error('tab closed'); },
-      onUpdated: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) },
-    },
-  };
-  await assert.rejects(openDjiWeather(chrome, () => assert.fail('must not capture')), /tab closed/);
-  assert.equal(listeners.size, 0);
+  const f = weatherWorkspace({ existing: true, onReload: () => { throw Error('tab closed'); } });
+  await assert.rejects(openDjiWeather(f.workspace, () => assert.fail('must not capture')), /tab closed/);
+  assert.equal(f.listeners.size, 0);
 });
 
 test('reports the specific missing weather item or component instead of suggesting an adapter upgrade', async () => {
@@ -205,19 +219,16 @@ test('does not collapse an expanded group while opening its device detail', asyn
 
 test('an hour of logged-out weather retries keeps the same redirected tab', async () => {
   for (const pending of [false, true]) {
-    let saved, created = 0;
-    const tab = {id: 7, url: WEATHER_URL, status: 'complete'};
-    const chrome = {storage: {local: {
-      get: async () => ({weatherTabId: saved}), set: async value => {saved = value.weatherTabId;},
-    }}, tabs: {
-      create: async () => { created++; tab.url = 'https://fh.dji.com/#/login'; return tab; },
-      get: async () => tab,
-    }};
+    const login = 'https://fh.dji.com/#/login';
+    const f = weatherWorkspace({ onCreate: tab => { tab.url = login; } });
     const capture = () => assert.fail('must not read weather while logged out');
-    await assert.rejects(openDjiWeather(chrome, capture), /登录/);
-    if (pending) { tab.url = WEATHER_URL; tab.pendingUrl = 'https://fh.dji.com/#/login'; }
-    for (let i = 0; i < 120; i++) await assert.rejects(openDjiWeather(chrome, capture), /登录/);
-    assert.equal(created, 1);
-    assert.equal(saved, 7);
+    await assert.rejects(openDjiWeather(f.workspace, capture), /登录/);
+    if (pending) { f.tab.url = WEATHER_URL; f.tab.pendingUrl = login; }
+    for (let i = 0; i < 120; i++) await assert.rejects(openDjiWeather(f.restart(), capture), /登录/);
+    assert.equal(f.creates(), 1);
+    assert.equal(f.reloads(), 0);
+    Object.assign(f.tab, { url: WEATHER_URL, pendingUrl: null });
+    assert.equal(await openDjiWeather(f.restart(), async id => id), 7);
+    assert.equal(f.creates(), 1);
   }
 });

@@ -13,7 +13,7 @@ export async function readDjiTasks(expectedUrl, options = {}) {
   // the rendered row carries the human-facing type and route columns. Keep
   // both sources together so the client can reproduce the same row the user
   // sees in 司空 instead of inventing a local route or task type.
-  const visibleRows = async () => {
+  const visibleRows = async deadline => {
     if (typeof document === 'undefined') return new Map();
     const rows = new Map();
     let date = '';
@@ -49,7 +49,18 @@ export async function readDjiTasks(expectedUrl, options = {}) {
       const parsed = Date.parse(`${day}T${time}:00+08:00`);
       return Number.isFinite(parsed) ? parsed : 0;
     };
-    for (const row of document.querySelectorAll('tbody tr, tr[role="row"]')) {
+    // A cold plan page may initially contain only a date separator. Give
+    // task cells a brief opportunity to appear, within the first read's budget.
+    const tableRows = () => [...document.querySelectorAll('tbody tr, tr[role="row"]')];
+    const hasTaskCells = row => row.querySelector?.('.plan-name-wrapper, .action-box')
+      || row.querySelectorAll?.('.duration-box .time-content')?.length > 0;
+    let snapshot = tableRows();
+    while (!snapshot.some(hasTaskCells) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(200, deadline - Date.now())));
+      snapshot = tableRows();
+    }
+    if (location.href !== expectedUrl) throw new Error('任务读取期间页面已切换，请重试');
+    for (const row of snapshot) {
       const cells = [...(row.children || [])].filter(cell => cell.tagName === 'TD');
       const groups = [...(row.querySelectorAll?.('.duration-box .time-content') || [])];
       // A date separator is a keyed row too, but it has no execution cells.
@@ -89,8 +100,7 @@ export async function readDjiTasks(expectedUrl, options = {}) {
       });
     }
     for (const [key, row] of rows) {
-      const source = [...document.querySelectorAll('tbody tr, tr[role="row"]')]
-        .find(candidate => candidate.getAttribute?.('data-row-key') === key);
+      const source = snapshot.find(candidate => candidate.getAttribute?.('data-row-key') === key);
       if (!source || !source.textContent?.includes('部分执行')) continue;
       const reason = await readPartialReason(source);
       if (reason) row.partialReason = reason;
@@ -172,8 +182,11 @@ export async function readDjiTasks(expectedUrl, options = {}) {
       mission: { missionId: 0, missionName, startTime, endTime, geoLocation: '' },
       status: states[row.status], noMedia, mediaReady: !actualTimeMissing && (noMedia || uploadedAll) };
   };
+  // The validated API page is the source of task records. Its request starts
+  // even if FlightHub hasn't rendered the table or another panel is spinning.
+  const rowDeadline = Date.now() + 2000;
   const first = await request(1);
-  visible = await visibleRows();
+  if (first.list.length) visible = await visibleRows(rowDeadline);
   const tasks = new Map(first.list.map(row => { const task = normalize(row); return [task.taskId, task]; }));
   const lastPage = Math.max(1, Math.ceil(first.pagination.total / 50));
   // New executions can shift every later page. Restart the historical sweep

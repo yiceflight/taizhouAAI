@@ -174,7 +174,36 @@ function browserFixture(url, initial = []) {
     create: async options => {created.push(options);const tab={id:17,url:options.url,status:'complete'};tabs.push(tab);return tab;},
   }}};
 }
-for (const [name, url, open] of [['Airins',air,openAirinsForHealth],['DJI',dji,openDjiForHealth]]) {
+async function checkDjiWorkspace(chrome, capture, timing) {
+  chrome.tabs.getInGroup = id => chrome.tabs.get(id);
+  const workspace = {
+    inspect: async () => {
+      const [tab] = await chrome.tabs.query({url: 'https://fh.dji.com/*'});
+      return tab ? { tab, role: 'idle' } : null;
+    },
+    acquire: async ({role, url}) => { assert.equal(role, 'health'); return chrome.tabs.create({url, active: false}); },
+  };
+  return openDjiForHealth(chrome, workspace, capture, timing);
+}
+
+test('DJI checks the draft or report in place and never recovers a protected page by navigation', async () => {
+  for (const [role, url] of [['flight', dji + '/create-plan'], ['manual', dji + '/create-plan'], ['media', dji.replace('#/plan', '#/media?pid=91')]]) {
+    const tab = { id: 83, status: 'complete', url };
+    const workspace = { inspect: async () => ({tab, role}) };
+    const chrome = { tabs: { getInGroup: async id => id === tab.id ? tab : null } };
+    const result = await openDjiForHealth(chrome, workspace, async (id, job) => {
+      assert.equal(id, tab.id);
+      assert.ok(job.djiWorkspace);
+      return {url, state: 'error', reason: 'blank_page'};
+    });
+    assert.equal(result.tabId, tab.id);
+    assert.equal(result.reason, 'blank_page');
+    chrome.tabs.getInGroup = async () => null;
+    await assert.rejects(openDjiForHealth(chrome, workspace, () => assert.fail('moved tab')), /移出/);
+  }
+});
+
+for (const [name, url, open] of [['Airins',air,openAirinsForHealth],['DJI',dji,checkDjiWorkspace]]) {
   test(`${name} startup opens a missing page once in the background and reuses it on repeated checks`, async () => {
     const f=browserFixture(url);
     const capture=async(id,job)=>{assert.equal(job.type,'site-health');return{url:f.tabs.find(tab=>tab.id===id).url,state:'ready'};};
@@ -195,11 +224,11 @@ for (const [name, url, open] of [['Airins',air,openAirinsForHealth],['DJI',dji,o
       assert.equal(result.state,state);assert.equal(f.created.length,0);
     }
     const loading=browserFixture(url,[{id:4,url,status:'loading'}]);
-    await assert.rejects(open(loading.chrome,()=>assert.fail('must wait for page'),loading.timing),/加载超时/);
+    await assert.rejects(open(loading.chrome,()=>assert.fail('must wait for page'),loading.timing),/加载超时|仍在加载/);
     assert.equal(loading.created.length,0);
     const redirected=browserFixture(url);
     redirected.chrome.tabs.get=async()=>({id:17,url:'https://evil.test',status:'complete'});
-    await assert.rejects(open(redirected.chrome,()=>assert.fail('must not capture outside origin'),redirected.timing),/非授权/);
+    await assert.rejects(open(redirected.chrome,()=>assert.fail('must not capture outside origin'),redirected.timing),/非授权|来源不匹配/);
     assert.equal(redirected.created.length,1);
     const login=browserFixture(url);
     login.chrome.tabs.get=async()=>({id:17,url:`${new URL(url).origin}/#/login`,status:'complete'});

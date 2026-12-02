@@ -43,6 +43,38 @@ describe('drone task display',()=>{
     expect(render(d).querySelector('.drone-status-danger')).toBeNull();
   });
 
+  it.each(['preparing', 'failed'] as const)('shows scheduled %s checks until the scheduler returns a new state', state => {
+    const d = reading(data(), 2);
+    d.flight.attemptLimit = 3;
+    d.flight.event = { ...event(state), retryAt: now + 90000, attempt: 2, error: '司空新建入口尚未就绪' };
+    const waiting = state === 'preparing';
+    const title = waiting ? '等待司空页面就绪' : '巡查计划准备未完成';
+    expect(flightSummary(d, true, now).title).toContain(waiting ? '90 秒后再检查' : '90 秒后自动重试');
+    expect(flightSummary(d, true, now + 91000).title).toContain('等待调度检查');
+    if (!waiting) expect(flightSummary(d, true, now).detail).toContain('第 3/3 次准备');
+    const header = renderToStaticMarkup(<DroneStatus compact data={d} ready started busy={false} action={async()=>true} onFlight={()=>{}}/>);
+    expect(header).toContain(title);
+    const overview = parseHTML(renderToStaticMarkup(<MonitoringPanel data={d} ready started busy={false} action={async()=>true} onFlight={()=>{}} onPrepare={()=>{}}/>)).document;
+    expect(overview.querySelector('.task-callout')?.textContent).toContain('司空新建入口尚未就绪');
+    expect(overview.querySelector('.drone-status-copy')?.textContent).toContain(title);
+    expect(button(overview, '取消任务')).toBeDefined();
+    expect(overview.documentElement.textContent).not.toContain('人工处理');
+    expect(button(overview, '核验并重新执行')).toBeUndefined();
+    expect(button(overview, '立即执行任务')).toBeUndefined();
+    d.flight.event.retryAt = null;
+    if (!waiting) expect(flightSummary(d, true, now).needsManualLaunch).toBe(true);
+  });
+
+  it.each([false, true])('shows the lost draft receipt during review, preview %s', preview => {
+    const d = data();
+    d.flight.event = { ...event('review_pending'), draftPhase: 'reviewRequired', preview, error: '原草稿已离开托管分组' };
+    const doc = render(d);
+    expect(doc.querySelector('.drone-status-copy')?.textContent).toContain(preview ? '原草稿待核查' : '正在核查原任务');
+    expect(doc.querySelector('.drone-status-copy')?.textContent).toContain('原草稿已离开托管分组');
+    expect(button(doc, preview ? '结束演练' : '刷新状态')).toBeDefined();
+    expect(button(doc, '核验并重新执行')).toBeUndefined();
+  });
+
   it.each(['completed', 'flight_error'] as const)('shows the archived %s receipt for the exceeding hour in both displays', status => {
     const d = data();
     const hour = new Date(now + 7 * 3600000).toISOString().slice(0, 13).replace('T', ' ') + ':00:00';

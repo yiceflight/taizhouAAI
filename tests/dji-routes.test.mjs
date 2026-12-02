@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { readDjiRoutes } from '../extension/src/dji-routes.js';
+import { createDjiWorkspace, DJI_WORKSPACE } from '../extension/src/dji-workspace.js';
 import { PLAN_URL } from '../extension/src/flight-plan.js';
 
 const project = 'c7ea6bbc-110d-4dc9-ac75-4653ebbbca49';
@@ -117,29 +118,39 @@ test('uses the web library auth token and tolerates nested list responses', asyn
   assert.equal(result.routes[0].updateTime, 42);
 });
 
-test('worker retries another open project tab when the active tab has an expired session', async () => {
+test('route synchronization retries the same work tab after login and leaves other project tabs alone', async () => {
   const source = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
-  const sync = source.slice(source.indexOf('async function syncDjiRoutes('), source.indexOf('async function bridgeTabs('));
-  const tabs = [
-    { id: 1, url: PLAN_URL, status: 'complete', active: true },
-    { id: 2, url: PLAN_URL.replace('#/plan', '#/team'), status: 'complete', active: false },
-  ];
-  const calls = [];
+  const sync = source.slice(source.indexOf('async function syncDjiRoutes('), source.indexOf('async function openBusinessSite('));
+  const taskTabFor = source.slice(source.indexOf('async function taskTabFor('), source.indexOf('const REPORT_MEDIA_ROOT'));
+  const work = { id: 2, url: PLAN_URL, status: 'complete' };
+  const other = { id: 1, url: PLAN_URL, status: 'complete', active: true };
+  const saved = { [DJI_WORKSPACE]: { tabId: work.id, role: 'tasks', url: PLAN_URL, loading: false } };
+  let expired = true;
+  const calls = [], refreshes = [];
   const result = { url: PLAN_URL, apiVersion: 1, routes: [{ routeId: id(4), name: '可用航线', updateTime: 1 }] };
-  const context = vm.createContext({
-    PLAN_URL, evaluateBackgroundRead,
-    readDjiRoutes: async () => result,
-    evaluationValue: response => response.result.value,
-    debuggerSession: { acquire: async tabId => { calls.push(tabId); if (tabId === 1) throw new Error('司空登录已过期'); return true; }, release: async () => {} },
-    chrome: {
-      tabs: { query: async () => tabs, get: async id => tabs.find(tab => tab.id === id) },
-      debugger: { sendCommand: async ({ tabId }) => ({ result: { value: tabId === 2 ? result : null } }) },
-    },
+  const chrome = {
+    tabs: { query: async () => [other, work], getInGroup: async id => [other, work].find(tab => tab.id === id) },
+    storage: { local: { get: async key => ({ [key]: saved[key] }), set: async values => Object.assign(saved, values) } },
+    debugger: { sendCommand: async ({ tabId }, method) => {
+      if (method !== 'Runtime.evaluate') return;
+      calls.push(tabId);
+      if (expired) throw new Error('司空登录已过期');
+      return { result: { value: result } };
+    } },
+  };
+  const evaluate = () => vm.runInNewContext(taskTabFor + sync + '; syncDjiRoutes()', {
+    PLAN_URL, evaluateBackgroundRead, readDjiRoutes,
+    evaluationValue: response => response.result.value, chrome,
+    debuggerSession: { acquire: async () => true, release: async () => {} },
+    djiWorkspace: createDjiWorkspace(chrome, { refresh: async tab => { refreshes.push(tab.id); } }),
   });
-  vm.runInContext(sync, context);
-  const actual = await vm.runInContext('syncDjiRoutes()', context);
-  assert.deepEqual(calls, [1, 2]);
-  assert.deepEqual(actual.routes, result.routes);
+  await assert.rejects(evaluate(), /登录已过期/);
+  assert.deepEqual(calls, [work.id]);
+  expired = false;
+  assert.deepEqual((await evaluate()).routes, result.routes);
+  assert.deepEqual(calls, [work.id, work.id]);
+  assert.deepEqual(refreshes, [work.id, work.id]);
+  assert.equal(saved[DJI_WORKSPACE].tabId, work.id);
 });
 
 test('syncs nested folders and pagination without merging same-name routes', async () => {

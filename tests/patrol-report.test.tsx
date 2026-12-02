@@ -460,6 +460,18 @@ describe('task-owned reports', () => {
     expect(rows.find(row => row.textContent?.includes(first.missionName))?.classList.contains('task-row-app')).toBe(false);
     expect(rows.find(row => row.textContent?.includes('历史报告'))?.classList.contains('task-row-app')).toBe(false);
   });
+  it('shows a scheduled check only on the current preparation receipt', async () => {
+    const flightEvent = { id: 'active', name: '本小时自动巡查', observedAt: '2026-10-08 19:00:00', source: 'auto', status: 'failed', retryAt: Date.now() + 90000 };
+    const previous = { ...flightEvent, id: 'previous', name: '上一小时自动巡查' };
+    await act(async () => root.render(<FlightReportPanel tabs={tabs} ready onPrepare={prepare} openAir={() => {}} openMedia={() => {}} flightEvent={flightEvent} flightRecords={[previous]} />));
+    const rows = [...document.querySelectorAll('.task-row-app')];
+    const currentRow = rows.find(row => row.textContent?.includes(flightEvent.name));
+    expect(currentRow?.textContent).toContain('等待自动重试');
+    expect(currentRow?.textContent).not.toContain('人工核验');
+    const previousRow = rows.find(row => row.textContent?.includes(previous.name));
+    expect(previousRow?.textContent).toContain('本次准备未完成');
+    expect(previousRow?.textContent).not.toContain('下次自动检查');
+  });
   it('shows a weather-rejected automatic event as not flown and not retrying', async () => {
     const flightEvent: LocalFlightEvent = { id: 'weather-blocked', name: '钾离子超标巡查-20261008-19', observedAt: '2026-10-08 19:00:00', source: 'auto', status: 'failed', error: '天气条件未通过：阵风 6.1 m/s，超过 6 m/s，需现场复核。' };
     await act(async () => root.render(<FlightReportPanel tabs={tabs} ready onPrepare={prepare} openAir={() => {}} openMedia={() => {}} flightEvent={flightEvent} />));
@@ -617,8 +629,29 @@ describe('DJI scheduled flight automation', () => {
     await act(async () => vi.advanceTimersByTimeAsync(5000));
     const collected = ipc.invoke.mock.calls.filter(([command]) => command === 'collect_flight_report');
     expect(collected).toHaveLength(1);
-    expect(collected[0][1]).toEqual(expect.objectContaining({ request: expect.objectContaining({ mission: today.mission }) }));
+    expect(collected[0][1]).toEqual(expect.objectContaining({ request: expect.objectContaining({ mission: today.mission, automatic: true }) }));
+    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ automatic: true }));
     expect(document.body.textContent).toContain('生成报告');
+  });
+  it('drops collected data and the remaining automatic queue at Beijing midnight', async () => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-02T23:59:40+08:00') });
+    reports = []; missions = [];
+    const tasks = [external(), external(30 * 60000)];
+    let finish!: () => void;
+    const original = ipc.invoke.getMockImplementation()!;
+    ipc.invoke.mockImplementation(async (command, args) => {
+      if (command === 'sync_dji_report_tasks') return { tasks, skipped: 0 };
+      if (command === 'collect_flight_report') await new Promise<void>(resolve => { finish = resolve; });
+      return original(command, args);
+    });
+    await act(async () => root.render(<FlightReportPanel tabs={tabs.slice(1)} ready={false} mediaReady active={false} onPrepare={prepare} openAir={() => {}} openMedia={() => {}} />));
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    vi.setSystemTime(Date.parse('2026-12-03T00:00:01+08:00'));
+    await act(async () => finish());
+    expect(ipc.invoke.mock.calls.filter(([command]) => command === 'collect_flight_report')).toHaveLength(1);
+    expect(ipc.invoke.mock.calls.some(([command]) => command === 'save_flight_report' || command === 'send_flight_report_email')).toBe(false);
+    expect(document.body.textContent).toContain('已跨日，可手动生成报告');
+    expect(document.body.textContent).not.toContain('正在后台采集');
   });
   it('emails each automatically generated report and reports delivery errors on its task', async () => {
     useStableTestClock(); reports = []; missions = [];
@@ -639,7 +672,7 @@ describe('DJI scheduled flight automation', () => {
     });
     expect(document.querySelector('tbody tr')?.textContent).toContain('报告已生成，但邮件发送失败：SMTP 发送失败或结果未确认');
   });
-  it('synchronizes older Airins pages to associate historical DJI executions', async () => {
+  it('leaves historical Airins pagination to a manual refresh', async () => {
     useStableTestClock(); reports = []; missions = [];
     const task = external(7 * 86400000);
     const sampling = { ...task.mission, missionId: 88, startTime: task.mission.startTime + 78000 };
@@ -650,6 +683,8 @@ describe('DJI scheduled flight automation', () => {
       return original(command, args);
     });
     await render(); await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(ipc.invoke.mock.calls.some(([command, args]) => command === 'list_flight_missions' && args?.cursorId)).toBe(false);
+    await click('刷新任务');
     const row = [...document.querySelectorAll('tbody tr')].find(row => row.textContent?.includes(task.mission.missionName))!;
     expect(row.querySelector('a')?.getAttribute('href')).toContain('missionId=88');
     expect(ipc.invoke.mock.calls.some(([command]) => command === 'collect_flight_report')).toBe(false);
@@ -800,6 +835,7 @@ describe('DJI scheduled flight automation', () => {
     await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000));
     expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ regenerate: true, data: expect.objectContaining({ withoutAirData: false, mission: expect.objectContaining({ missionId: 99 }) }) }));
     expect(reports[0].withoutAirData).toBe(false);
+    expect(document.body.textContent).not.toContain('正在自动补齐可飞数据');
     await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000));
     expect(ipc.invoke.mock.calls.filter(([command]) => command === 'save_flight_report')).toHaveLength(2);
   });

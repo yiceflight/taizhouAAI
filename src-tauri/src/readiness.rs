@@ -182,6 +182,15 @@ fn empty(id: &str, state: &str, message: &str) -> SiteHealth {
 fn same_origin(url: &str, origin: &str) -> bool {
     tauri::Url::parse(url).is_ok_and(|u| u.origin().ascii_serialization() == origin)
 }
+fn dji_project_route(url: &str) -> Option<&str> {
+    let project = crate::flight::PLAN_URL.strip_suffix("#/plan")?;
+    let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
+    (path.trim_end_matches('/') == project).then(|| fragment.split('?').next().unwrap_or(""))
+}
+
+fn dji_workspace_route(url: &str) -> bool {
+    matches!(dji_project_route(url), Some("/plan" | "/plan/create-plan" | "/media" | "/team"))
+}
 fn valid_jiangsu_health(raw: &serde_json::Value) -> bool {
     raw["tabId"].as_i64().is_some_and(|id| id >= 0)
         && raw["url"].as_str().is_some_and(|url| {
@@ -252,14 +261,6 @@ fn evaluate(
 pub async fn verify_flight(app: &tauri::AppHandle) -> Result<(), String> {
     check_if_due(app, 1, false).await;
     require_flight(app)
-}
-// Whether a refused launch needs a person. A message that only asks for a
-// login or a usable page is waiting work, so the automatic attempt is retried
-// instead of consuming the source hour.
-pub fn transient_reason(message: &str) -> bool {
-    ["请先", "登录", "加载", "超时", "网络", "刷新", "未打开", "页面"]
-        .iter()
-        .any(|hint| message.contains(hint))
 }
 pub fn require_ready(app: &tauri::AppHandle) -> Result<(), String> {
     let state = view(app);
@@ -359,9 +360,9 @@ async fn refresh_sites(app: &tauri::AppHandle, force: bool) -> Result<(), String
     if !plugin(&snapshot).0 {
         return Ok(());
     }
-    for index in 0..SITES.len() {
-        check_if_due(app, index, force).await;
-    }
+    // Each site has its own lock. A slow FlightHub page can wait while the
+    // monitoring and Airins sessions complete their checks.
+    tokio::join!(check_if_due(app, 0, force), check_if_due(app, 1, force), check_if_due(app, 2, force));
     Ok(())
 }
 fn binding_matches(entry: &Cached, bridge: &crate::bridge::BridgeStatus, origin: &str) -> bool {
@@ -371,7 +372,10 @@ fn binding_matches(entry: &Cached, bridge: &crate::bridge::BridgeStatus, origin:
     match entry.health.tab_id {
         Some(id) => bridge.tabs.iter().any(|tab| {
             tab.tab.id == id && Some(&tab.session) == entry.health.session.as_ref()
-                && Some(&tab.tab.url) == entry.health.url.as_ref()
+                && entry.health.url.as_deref().is_some_and(|verified| {
+                    verified == tab.tab.url || (entry.health.id == "dji" && entry.health.state == "ready"
+                        && dji_workspace_route(verified) && dji_workspace_route(&tab.tab.url))
+                })
         }),
         None => !bridge.tabs.iter().any(|tab| same_origin(&tab.tab.url, origin)),
     }
@@ -427,7 +431,9 @@ async fn check_site(
         .iter()
         .any(|t| same_origin(&t.tab.url, origin));
     let open_missing = state.reserve_site_open(id, !has_tab);
-    let target = if let Some(tab) = tabs.first() {
+    let target = if id == "dji" && (open_missing || has_tab) {
+        Some((session.to_owned(), -1, None))
+    } else if let Some(tab) = tabs.first() {
         Some((tab.session.clone(), tab.tab.id, Some(tab.tab.url.clone())))
     } else if open_missing {
         bridge
@@ -446,7 +452,7 @@ async fn check_site(
                 json!({"type": match id {
                     "map" => "jiangsu-health",
                     "sniff" if open_missing => "airins-health-open",
-                    "dji" if open_missing => "dji-health-open",
+                    "dji" => "dji-health-open",
                     _ => "site-health",
                 }}),
             )
@@ -473,6 +479,7 @@ async fn check_site(
                 actual_url == Some(expected.as_str())
             } else {
                 actual_url.is_some_and(|url| same_origin(url, origin))
+                    && (id != "dji" || raw["state"] != "ready" || actual_url.and_then(dji_project_route).is_some())
                     && raw["tabId"].as_i64().is_some_and(|id| id >= 0)
             };
             if valid_url {
@@ -494,7 +501,7 @@ async fn check_site(
                     }
                 }
                 health.url = actual_url.map(str::to_owned);
-                health.tab_id = if open_missing || id == "map" {
+                health.tab_id = if open_missing || id == "map" || id == "dji" {
                     raw["tabId"].as_i64()
                 } else {
                     Some(tab_id)
@@ -619,6 +626,27 @@ async fn start_workspace_inner(app: &tauri::AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn dji_verified_workspace_follows_business_routes_only_on_the_original_tab() {
+        let (mut bridge, mut cache) = fixture();
+        let entry = &mut cache[1];
+        entry.health.url = Some(crate::flight::PLAN_URL.into());
+        let project = crate::flight::PLAN_URL.split('#').next().unwrap();
+        for route in ["/team", "/plan/create-plan", "/media?page=1&pid=folder"] {
+            bridge.tabs[1].tab.url = format!("{project}#{route}");
+            assert!(binding_matches(entry, &bridge, SITES[1].1));
+        }
+        entry.health.state = "login_required".into();
+        assert!(!binding_matches(entry, &bridge, SITES[1].1));
+        entry.health.state = "ready".into();
+        for url in [format!("{project}#/login"), format!("{project}-other#/media")] {
+            bridge.tabs[1].tab.url = url;
+            assert!(!binding_matches(entry, &bridge, SITES[1].1));
+        }
+        bridge.tabs[1].tab.url = format!("{project}#/team");
+        bridge.tabs[1].tab.id += 100;
+        assert!(!binding_matches(entry, &bridge, SITES[1].1));
+    }
+    #[test]
     fn jiangsu_health_accepts_authenticated_routes_and_tracks_the_verified_tab() {
         let mut raw = json!({"url": crate::monitoring::SOURCE_URL, "tabId": 17, "state": "ready"});
         assert!(valid_jiangsu_health(&raw));
@@ -700,6 +728,7 @@ mod tests {
         bridge.tabs.push(crate::bridge::TabStatus {
             session: "session".into(),
             tab: crate::bridge::BrowserTab {
+                purpose: None,
                 id: 3,
                 title: "Airins".into(),
                 url: "https://aai.airins.cn/sniff/HistoryCloud".into(),
@@ -718,6 +747,7 @@ mod tests {
             .map(|(i, (_, origin))| crate::bridge::TabStatus {
                 session: "session".into(),
                 tab: crate::bridge::BrowserTab {
+                    purpose: None,
                     id: i as i64,
                     title: "page".into(),
                     url: format!("{origin}/business"),

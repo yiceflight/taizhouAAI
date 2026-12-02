@@ -1,14 +1,35 @@
-import { createTaskTabManager } from '../extension/src/task-tab.js';
+import { createDjiWorkspace } from '../extension/src/dji-workspace.js';
 import { evaluateBackgroundRead } from '../extension/src/background-read.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
 import { evaluationValue } from '../extension/src/bridge-core.js';
-import { PLAN_URL, PLAN_RECIPE, validatePlanJob, validateSubmitJob, fillFlightPlan, readFlightStatus, readFlightSubmissionIssue, stepError } from '../extension/src/flight-plan.js';
+import { PLAN_URL, PLAN_RECIPE, validatePlanJob, validateSubmitJob, findPlanEntry, findPlanForm, planDraftGuard, eventFlightTab, retirePlanDraft, draftDisposition, matchesLegacyDraft, openPlanForm, fillFlightPlan, readFlightStatus, readFlightSubmissionIssue, stepError } from '../extension/src/flight-plan.js';
 const TEST_ROUTE = '东南火点巡查航线-改';
 const TEST_RECIPE = { ...PLAN_RECIPE, route: TEST_ROUTE };
 const job = { type: 'dji-prepare', submit: false, eventId: '00000000-0000-4000-8000-000000000001', name: '钾离子超标巡查-20260922-09', route: TEST_ROUTE, routeId: '00000000-0000-4000-8000-000000000002', folderPath: [{id:'folder',name:'日常巡逻'}] };
+function workspaceBindings(chrome) {
+  const storedId = async () => {
+    const key = 'flight-' + job.eventId;
+    return (await chrome.storage.local.get([key]))[key];
+  };
+  const djiWorkspace = {
+    inspect: async () => {
+      const id = await storedId();
+      return Number.isInteger(id) ? { role: 'flight', key: job.eventId, tab: await chrome.tabs.getInGroup(id) } : null;
+    },
+    acquire: async ({ role, key, url }) => {
+      assert.equal(role, 'flight'); assert.equal(key, job.eventId); assert.equal(url, PLAN_URL);
+      const id = await storedId();
+      return Number.isInteger(id) ? chrome.tabs.getInGroup(id) : chrome.tabs.create({ url: PLAN_URL });
+    },
+    waitReady: async id => chrome.tabs.getInGroup(id),
+    release: async () => true,
+    protectManual: async (_role, id, tabId) => { assert.equal(id, job.eventId); assert.equal(tabId, 42); return true; },
+  };
+  return { djiWorkspace, eventFlightTab, retirePlanDraft, draftDisposition, matchesLegacyDraft };
+}
 test('flight status reads the actual ended tab and progress-suffixed status', async () => {
   const { window, document } = parseHTML(`<html><body><button id="open">未完成</button><button id="done">已结束</button><table><tbody></tbody></table></body></html>`);
   window.HTMLElement.prototype.getClientRects = () => [1];
@@ -122,7 +143,7 @@ function fixture({ ambiguous=false, confirmOnly=false, changedHeight=false, base
   if(confirmOnly) btn('普通任务').setAttribute('type','submit');
   if(changedHeight) document.querySelector('#height').addEventListener('change',e=>e.target.value='60');
   let clock=0;
-  const run=(commit)=>runInNewContext(`(${fillFlightPlan.toString()})(${JSON.stringify(folderTest ? {...TEST_RECIPE,routeId:'correct-route',folderPath:[{id:'folder-target',name:'日常巡逻航线'}]} : TEST_RECIPE)},${JSON.stringify(name)},${JSON.stringify(PLAN_URL)},${commit},(${readFlightSubmissionIssue.toString()}))`, { document, location, URL, XMLHttpRequest:FakeXHR, HTMLInputElement:window.HTMLInputElement, Event:window.Event, Date:fastClock?{now:()=>clock}:Date, setTimeout:fastClock?(fn,ms)=>{clock+=ms;fn()}:setTimeout, getComputedStyle:()=>({visibility:'visible'}) });
+  const run=(commit)=>runInNewContext(`(${fillFlightPlan.toString()})(${JSON.stringify(folderTest ? {...TEST_RECIPE,routeId:'correct-route',folderPath:[{id:'folder-target',name:'日常巡逻航线'}]} : TEST_RECIPE)},${JSON.stringify(name)},${JSON.stringify(PLAN_URL)},${commit},(${readFlightSubmissionIssue.toString()}),{findPlanForm:(${findPlanForm.toString()})})`, { document, location, URL, XMLHttpRequest:FakeXHR, HTMLInputElement:window.HTMLInputElement, Event:window.Event, Date:fastClock?{now:()=>clock}:Date, setTimeout:fastClock?(fn,ms)=>{clock+=ms;fn()}:setTimeout, getComputedStyle:()=>({visibility:'visible'}) });
   const execute=async()=>{const draft=await run(false); return submit?run(true):draft;};
   return {execute,prepare:()=>run(false),commit:()=>run(true),document,chosenRoute:()=>chosenRoute,submissions:()=>submissions,followupExecutions:()=>followupExecutions};
 }
@@ -233,23 +254,23 @@ test('an existing weather modal stops submission before clicking the plan confir
 test('status polling recovers a matching draft weather reason without submitting or mixing another plan',async()=>{
   const {readFile}=await import('node:fs/promises');
   const worker=await readFile(new URL('../extension/src/service-worker.js',import.meta.url),'utf8');
-  const source=worker.slice(worker.indexOf('async function watchFlight(job)'),worker.indexOf('async function heartbeat()'));
+  const source=worker.slice(worker.indexOf('async function watchFlight(job)'),worker.indexOf('async function syncDjiTasks(job)'));
   for(const name of [job.name,'其他计划']) {
     const {window,document}=parseHTML(`<input placeholder="请输入计划名称" value="${name}"><div role="dialog"><div class="plan-app-ant-modal-body">执行设备 泰州环境监测 因天气原因：在线天气风速： 12.75m/s</div><button>执行</button></div>`);
     window.HTMLElement.prototype.getClientRects=()=>[1];
     for(const element of document.querySelectorAll('*')) element.click=()=>{throw Error('read-only polling must not click')};
-    const stored={[`flight-${job.eventId}`]:42,['flight-monitor-tab']:43};
+    const stored={[`flight-${job.eventId}`]:42,['flight-task-sync-tab']:43};
     const calls=[];
-    const chrome={storage:{local:{get:async key=>({[key]:stored[key]})}},tabs:{get:async id=>({id,status:'complete',url:id===42?PLAN_URL+'/create-plan':PLAN_URL})},debugger:{sendCommand:async(target,method,args)=>{
+    const chrome={storage:{local:{get:async()=>({...stored})}},tabs:{query:async()=>[{id:43,status:'complete',url:PLAN_URL}],getInGroup:async id=>({id,status:'complete',url:id===42?PLAN_URL+'/create-plan':PLAN_URL})},debugger:{sendCommand:async(target,method,args)=>{
       if (method !== "Runtime.evaluate") return;
       calls.push(target.tabId);
       return {result:{value:target.tabId===42?runInNewContext(args.expression,{document,location:{href:PLAN_URL+'/create-plan'},getComputedStyle:()=>({visibility:'visible'})}):{url:PLAN_URL,name:job.name,status:'执行中'}}};
     }}};
     const released=[];
     const debuggerSession={acquire:async()=>true,release:async id=>released.push(id)};
-    const execute=runInNewContext(`${source}; watchFlight`,{chrome,monitorTabFor:createTaskTabManager(chrome,{key:'flight-monitor-tab'}),debuggerSession,Date,JSON,PLAN_URL,readFlightSubmissionIssue,readFlightStatus,evaluationValue,evaluateBackgroundRead});
+    const execute=runInNewContext(`${source}; watchFlight`,{chrome,...workspaceBindings(chrome),debuggerSession,Date,JSON,PLAN_URL,planDraftGuard,readFlightSubmissionIssue,readFlightStatus,evaluationValue,evaluateBackgroundRead});
     if(name===job.name) {await assert.rejects(execute(job),/在线天气风速： 12\.75m\/s/);assert.deepEqual(calls,[42]);}
-    else {assert.equal((await execute(job)).status,'执行中');assert.deepEqual(calls,[42,43]);}
+    else {const hold=await execute(job);assert.equal(hold.status,'waiting_for_draft');assert.equal(hold.eventId,job.eventId);assert.equal(hold.name,job.name);assert.match(hold.detail,/返回计划列表后/);assert.deepEqual(calls,[42]);}
     assert.deepEqual(released,calls);
   }
 });
@@ -274,14 +295,14 @@ test('extension persists a submission claim before evaluation and refuses replay
   const source=worker.slice(worker.indexOf('async function submitFlight(job)'),worker.indexOf('async function openPreparedFlight(job)'));
   const submittedJob={...job,type:'dji-submit',submit:true};
   for(const loseReceipt of [false,true]) {
-    const stored={[`flight-${job.eventId}`]:42,[`flight-review-${job.eventId}`]:{tabId:42,startedAt:Date.now()-31000,canceled:false}};let evaluations=0;
-    const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{get:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{
+    const stored={[`flight-${job.eventId}`]:42,[`flight-entry-${job.eventId}`]:{tabId:42,phase:'entered'},[`flight-review-${job.eventId}`]:{tabId:42,startedAt:Date.now()-31000,canceled:false}};let evaluations=0;
+    const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{getInGroup:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{
       assert.ok(stored[`flight-submit-${job.eventId}`]);evaluations++;
       if(loseReceipt)throw Error('receipt lost');
       return {status:'submitted',submitted:true,name:job.name,url:PLAN_URL};
     }}};
     const debuggerSession={acquire:async tabId=>{await chrome.debugger.attach({tabId},'1.3');return true},release:async(tabId,attached)=>{if(attached)await chrome.debugger.detach({tabId})}};
-    const execute=runInNewContext(`let capturing=false; ${source}; submitFlight`,{chrome,debuggerSession,Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,fillFlightPlan,readFlightSubmissionIssue,evaluationValue:v=>v});
+    const execute=runInNewContext(`let capturing=false; ${source}; submitFlight`,{chrome,...workspaceBindings(chrome),debuggerSession,Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,findPlanForm,planDraftGuard,fillFlightPlan,readFlightSubmissionIssue,evaluationValue:v=>v});
     if(loseReceipt)await assert.rejects(execute(submittedJob),/receipt lost/);else await execute(submittedJob);
     await assert.rejects(execute(submittedJob),/禁止重复提交/);assert.equal(evaluations,1);
   }
@@ -293,16 +314,17 @@ test('a canceled browser review cannot reach the final confirmation', async()=>{
   const source=worker.slice(worker.indexOf('async function submitFlight(job)'),worker.indexOf('async function openPreparedFlight(job)'));
   const stored={
     [`flight-${job.eventId}`]:42,
+    [`flight-entry-${job.eventId}`]:{tabId:42,phase:'entered'},
     [`flight-review-${job.eventId}`]:{tabId:42,startedAt:Date.now()-31000,canceled:true},
   };
   let evaluations=0;
   const chrome={
     storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},
-    tabs:{get:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},
+    tabs:{getInGroup:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},
     debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{evaluations++;throw Error('must not submit')}},
   };
   const debuggerSession={acquire:async tabId=>{await chrome.debugger.attach({tabId},'1.3');return true},release:async(tabId,attached)=>{if(attached)await chrome.debugger.detach({tabId})}};
-  const execute=runInNewContext(`let capturing=false; ${source}; submitFlight`,{chrome,debuggerSession,Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,fillFlightPlan,readFlightSubmissionIssue,evaluationValue:v=>v});
+  const execute=runInNewContext(`let capturing=false; ${source}; submitFlight`,{chrome,...workspaceBindings(chrome),debuggerSession,Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,findPlanForm,planDraftGuard,fillFlightPlan,readFlightSubmissionIssue,evaluationValue:v=>v});
   await assert.rejects(execute({...job,type:'dji-submit',submit:true}),/已取消/);
   assert.equal(evaluations,0);
 });
@@ -313,16 +335,17 @@ test('a missing review panel does not block automatic final confirmation', async
   const source=worker.slice(worker.indexOf('async function submitFlight(job)'),worker.indexOf('async function openPreparedFlight(job)'));
   const stored={
     [`flight-${job.eventId}`]:42,
+    [`flight-entry-${job.eventId}`]:{tabId:42,phase:'entered'},
     [`flight-review-${job.eventId}`]:{tabId:42,startedAt:Date.now()-31000,canceled:false},
   };
   let evaluations=0;
   const chrome={
     storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},
-    tabs:{get:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async(_tab,message)=>({ok:message.type==='flight.review.close'})},
+    tabs:{getInGroup:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async(_tab,message)=>({ok:message.type==='flight.review.close'})},
     debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{evaluations++;return {status:'submitted',submitted:true,name:job.name,url:PLAN_URL}}},
   };
   const debuggerSession={acquire:async tabId=>{await chrome.debugger.attach({tabId},'1.3');return true},release:async(tabId,attached)=>{if(attached)await chrome.debugger.detach({tabId})}};
-  const execute=runInNewContext(`let capturing=false; ${source}; submitFlight`,{chrome,debuggerSession,Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,fillFlightPlan,readFlightSubmissionIssue,evaluationValue:v=>v});
+  const execute=runInNewContext(`let capturing=false; ${source}; submitFlight`,{chrome,...workspaceBindings(chrome),debuggerSession,Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,findPlanForm,planDraftGuard,fillFlightPlan,readFlightSubmissionIssue,evaluationValue:v=>v});
   await execute({...job,type:'dji-submit',submit:true});
   assert.equal(evaluations,1);
   assert.ok(stored[`flight-submit-${job.eventId}`]);
@@ -461,18 +484,18 @@ test('automatic preparation accepts verified flight fields while still rejecting
   for (const missing of [null,'选择设备','最低返航高度（相对机场）']) {
     const stored={};const messages=[];
     const result={...filled,verified:filled.verified.filter(label=>label!==missing)};
-    const chrome={storage:{local:{get:async key=>({[key]:stored[key]}),set:async values=>Object.assign(stored,values)}},tabs:{
+    const chrome={storage:{local:{get:async()=>({...stored}),set:async values=>Object.assign(stored,values)}},tabs:{
       create:async()=>({id:42,status:'complete',url:PLAN_URL}),
-      get:async()=>({id:42,status:'complete',url:filled.url}),
+      getInGroup:async()=>({id:42,status:'complete',url:filled.url}),
       sendMessage:async(id,message)=>{messages.push(message);return {ok:true};},
-    },debugger:{sendCommand:async()=>({result:{value:result}})}};
+    },debugger:{sendCommand:async (_target,_method,params)=>({result:{value:params.expression.startsWith('('+fillFlightPlan.toString())?result:true}})}};
     const execute=runInNewContext(`let capturing=false; ${source}; prepareFlight`,{
-      chrome,validatePlanJob,PLAN_URL,PLAN_RECIPE,fillFlightPlan,evaluationValue,
+      chrome,...workspaceBindings(chrome),validatePlanJob,PLAN_URL,PLAN_RECIPE,findPlanEntry,findPlanForm,planDraftGuard,openPlanForm,fillFlightPlan,evaluationValue,
       debuggerSession:{acquire:async()=>true,release:async()=>{}},Date,JSON,
     });
     const task=execute({...job,autoSubmit:true});
     if(missing) {
-      await assert.rejects(task,/核对面板字段未全部通过/);
+      const review=await task; assert.equal(review.status,'review_required'); assert.match(review.detail,/核对面板字段未全部通过/);
       assert.ok(!messages.some(message=>message.type==='flight.review.verified'));
     } else {
       assert.equal((await task).status,'ready');
@@ -488,18 +511,369 @@ test('submission failures always report whether the launch click may have happen
   const submittedJob={...job,type:'dji-submit',submit:true};
   // Page ran, nothing clicked: a retry with a fresh draft is safe.
   const notSent=async error=>{
-    const stored={[`flight-${job.eventId}`]:42,[`flight-review-${job.eventId}`]:{tabId:42,startedAt:null,canceled:false}};
-    const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{get:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{if(error)throw error;return{exceptionDetails:{text:'x',exception:{description:'Error: '+error}}}}}};
-    const execute=runInNewContext('let capturing=false; '+source+'; submitFlight',{chrome,debuggerSession:{acquire:async()=>true,release:async()=>{}},Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,fillFlightPlan,readFlightSubmissionIssue,evaluationValue,stepError});
+    const stored={[`flight-${job.eventId}`]:42,[`flight-entry-${job.eventId}`]:{tabId:42,phase:'entered'},[`flight-review-${job.eventId}`]:{tabId:42,startedAt:null,canceled:false}};
+    const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{getInGroup:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{if(error)throw error;return{exceptionDetails:{text:'x',exception:{description:'Error: '+error}}}}}};
+    const execute=runInNewContext('let capturing=false; '+source+'; submitFlight',{chrome,...workspaceBindings(chrome),debuggerSession:{acquire:async()=>true,release:async()=>{}},Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,findPlanForm,planDraftGuard,fillFlightPlan,readFlightSubmissionIssue,evaluationValue,stepError});
     return assert.rejects(execute(submittedJob),e=>{assert.match(String(e),/未发送起飞请求$/);return true});
   };
   await notSent('填写超时；未发送起飞请求');
   // Page threw before the click: the worker cannot prove the click was not
   // made, so it must not claim the request was unsent.
   for(const error of ['Runtime.evaluate: Target closed','页面脚本执行失败']){
-    const stored={[`flight-${job.eventId}`]:42,[`flight-review-${job.eventId}`]:{tabId:42,startedAt:null,canceled:false}};
-    const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{get:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{throw Error(error)}}};
-    const execute=runInNewContext('let capturing=false; '+source+'; submitFlight',{chrome,debuggerSession:{acquire:async()=>true,release:async()=>{}},Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,fillFlightPlan,readFlightSubmissionIssue,evaluationValue,stepError});
+    const stored={[`flight-${job.eventId}`]:42,[`flight-entry-${job.eventId}`]:{tabId:42,phase:'entered'},[`flight-review-${job.eventId}`]:{tabId:42,startedAt:null,canceled:false}};
+    const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{getInGroup:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{throw Error(error)}}};
+    const execute=runInNewContext('let capturing=false; '+source+'; submitFlight',{chrome,...workspaceBindings(chrome),debuggerSession:{acquire:async()=>true,release:async()=>{}},Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,findPlanForm,planDraftGuard,fillFlightPlan,readFlightSubmissionIssue,evaluationValue,stepError});
     await assert.rejects(execute(submittedJob),e=>{assert.match(String(e),new RegExp(error));assert.doesNotMatch(String(e),/未发送起飞请求/);return true});
   }
+});
+
+test('slow plan entry reuses its loading tab indefinitely and fills only after actionable form controls appear', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function prepareFlight(job)'), worker.indexOf('async function submitFlight(job)'));
+  const { window, document } = parseHTML('<html><body><div>加载中</div></body></html>');
+  window.HTMLElement.prototype.getClientRects = function () { return this.hidden ? [] : [1]; };
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const tab = { id: 42, status: 'loading', url: 'about:blank', pendingUrl: PLAN_URL, active: true };
+  const stored = {};
+  let now = 1000, creates = 0, clicks = 0, fills = 0;
+  const clock = { now: () => now };
+  const page = {
+    location: { get href() { return tab.url; } }, document, Date: clock,
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    setTimeout(callback, ms) { now += ms; document.querySelector('#ordinary').disabled = false; callback(); },
+  };
+  const chrome = {
+    storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
+    tabs: { create: async () => { creates++; return tab; }, getInGroup: async () => tab,
+      sendMessage: async () => { throw Error('unexpected review during prefill'); } },
+    debugger: { sendCommand: async (_target, _method, params) => {
+      if (params.expression.startsWith('(' + fillFlightPlan.toString())) {
+        assert.equal(document.querySelector('#ordinary').disabled, false);
+        fills++;
+        return { result: { value: { name: job.name, status: 'ready', submitted: false, url: tab.url } } };
+      }
+      return { result: { value: await runInNewContext(params.expression, page) } };
+    } },
+  };
+  const prepare = runInNewContext('let capturing=false; ' + source + '; prepareFlight', {
+    chrome, ...workspaceBindings(chrome), validatePlanJob, PLAN_URL, PLAN_RECIPE, findPlanEntry, findPlanForm, planDraftGuard, openPlanForm, fillFlightPlan,
+    evaluationValue, debuggerSession: { acquire: async () => true, release: async () => {} }, Date: clock,
+  });
+  const poll = () => prepare({ ...job, expiresAt: now + 180000 });
+  const expectWaiting = async () => {
+    const result = await poll();
+    assert.equal(result.waitingForEntry, true);
+    assert.equal(result.submitted, false);
+    assert.equal(result.eventId, job.eventId);
+    assert.equal(creates, 1);
+    assert.equal(clicks, 0);
+    assert.equal(fills, 0);
+  };
+  await expectWaiting();
+  now += 24 * 3600 * 1000;
+  await expectWaiting();
+  Object.assign(tab, { url: PLAN_URL, pendingUrl: null, status: 'complete' });
+  await expectWaiting();
+  document.body.innerHTML = '<button disabled>新建计划</button>';
+  const entry = document.querySelector('button');
+  entry.onclick = () => {
+    clicks++;
+    tab.url = PLAN_URL + '/create-plan';
+    document.body.innerHTML = '<section><input placeholder="请输入计划名称"><label>任务类型</label><button id="ordinary" disabled>普通任务</button><label>媒体存储位置</label></section>';
+  };
+  await expectWaiting();
+  entry.disabled = false;
+  entry.hidden = true;
+  await expectWaiting();
+  entry.hidden = false;
+  assert.equal((await poll()).status, 'ready');
+  assert.equal(clicks, 1);
+  assert.equal(fills, 1);
+  assert.equal(creates, 1);
+  stored['flight-review-' + job.eventId] = { canceled: true };
+  await assert.rejects(poll(), /取消/);
+  delete stored['flight-review-' + job.eventId];
+  stored['flight-submit-' + job.eventId] = { attemptedAt: now };
+  await assert.rejects(poll(), /禁止重复/);
+  delete stored['flight-submit-' + job.eventId];
+  assert.match((await prepare({ ...job, expiresAt: now })).detail, /过期/);
+  tab.url = 'https://fh.dji.com/login';
+  assert.equal((await poll()).status, 'review_required');
+  assert.equal(fills, 1);
+});
+
+test('after one entry click a slow form can expire without filling or confirming', async () => {
+  let at = 0, clicks = 0;
+  const location = { href: PLAN_URL };
+  const { window, document } = parseHTML('<html><body><button>新建计划</button></body></html>');
+  window.HTMLElement.prototype.getClientRects = () => [1];
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  document.querySelector('button').onclick = () => { clicks++; location.href += '/create-plan'; };
+  const page = { location, document, Date: { now: () => at }, getComputedStyle: () => ({}),
+    setTimeout(fn, ms) { at += ms; fn(); } };
+  const open = (expires, mayEnter) => runInNewContext('(' + openPlanForm.toString() + ')(expected, name, expires, (' + findPlanEntry.toString() + '), (' + findPlanForm.toString() + '), eventId, mayEnter, (' + planDraftGuard.toString() + '))',
+    { ...page, expected: PLAN_URL, name: job.name, expires, eventId: job.eventId, mayEnter });
+  await assert.rejects(open(1000,true), /请求已过期/);
+  assert.equal(at, 1000);
+  assert.equal(clicks, 1);
+  await assert.rejects(open(null,false), /司空预填加载超时：计划表单控件尚未就绪/);
+  assert.equal(clicks, 1);
+});
+
+test('custom plan entry wrappers require one visible exact label and respect disabled ancestors', () => {
+  const { window, document } = parseHTML('<html><body><div id="entry" aria-disabled="true"><span>新建计划</span></div><button>新建计划帮助</button></body></html>');
+  window.HTMLElement.prototype.getClientRects = () => [1];
+  const probe = () => runInNewContext('(' + findPlanEntry.toString() + ')(expected)',
+    { location: { href: PLAN_URL }, expected: PLAN_URL, document, getComputedStyle: () => ({}) });
+  const entry = document.getElementById('entry');
+  let clicks = 0;
+  entry.onclick = () => { clicks++; };
+  assert.equal(probe(), null);
+  entry.removeAttribute('aria-disabled');
+  probe().click();
+  assert.equal(clicks, 1);
+  entry.insertAdjacentHTML('afterend', '<div>新建计划</div>');
+  assert.throws(probe, /未唯一定位/);
+  assert.equal(clicks, 1);
+});
+
+test('a preparation retry can fill only the original live draft after a worker restart', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function prepareFlight(job)'), worker.indexOf('async function submitFlight(job)'));
+  for (const change of ['same', 'list', 'moved', 'closed', 'new document', 'new draft', 'operator clicked', 'storage lost']) {
+    const tab = { id: 42, status: 'complete', url: PLAN_URL, active: true };
+    const stored = {};
+    let clicks = 0, fills = 0, creates = 0, inGroup = true;
+    const listeners = new Map();
+    const form = '<section><input placeholder="请输入计划名称"><label>任务类型</label><button>普通任务</button><label>媒体存储位置</label></section>';
+    const page = { location: { get href() { return tab.url; } }, Date, getComputedStyle: () => ({ visibility: 'visible' }),
+      addEventListener(type, fn) { listeners.set(type, fn); } };
+    function load(html) {
+      const { window, document } = parseHTML('<html><body>' + html + '</body></html>');
+      window.HTMLElement.prototype.getClientRects = () => [1];
+      window.HTMLElement.prototype.scrollIntoView = () => {};
+      page.document = document;
+    }
+    load('<button>新建计划</button>');
+    page.document.querySelector('button').onclick = () => {
+      clicks++;
+      assert.equal(stored['flight-entry-' + job.eventId].phase, 'entered');
+      tab.url = PLAN_URL + '/create-plan';
+      page.document.body.innerHTML = form;
+    };
+    const chrome = {
+      storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
+      tabs: { create: async () => { creates++; return tab; }, getInGroup: async () => inGroup ? tab : null },
+      debugger: { sendCommand: async (_target, _method, { expression }) => {
+        if (expression.startsWith('(' + fillFlightPlan.toString())) {
+          if (++fills === 1) throw Error('等待指定设备超时，已停止填写');
+          return { result: { value: { name: job.name, status: 'ready', submitted: false, url: tab.url } } };
+        }
+        return { result: { value: await runInNewContext(expression, page) } };
+      } },
+    };
+    const restart = () => runInNewContext('let capturing=false; ' + source + '; prepareFlight', {
+      chrome, ...workspaceBindings(chrome), validatePlanJob, PLAN_URL, PLAN_RECIPE, findPlanEntry, findPlanForm, planDraftGuard, openPlanForm,
+      fillFlightPlan, evaluationValue, debuggerSession: { acquire: async () => true, release: async () => {} },
+    });
+    assert.equal((await restart()(job)).status, 'waiting_for_form');
+    if (change === 'list') tab.url = PLAN_URL;
+    if (change === 'moved' || change === 'closed') inGroup = false;
+    if (change === 'new document') load(form);
+    if (change === 'new draft') {
+      listeners.get('hashchange')({ oldURL: tab.url, newURL: PLAN_URL });
+      listeners.get('hashchange')({ oldURL: PLAN_URL, newURL: tab.url });
+      page.document.body.innerHTML = form;
+    }
+    if (change === 'operator clicked') {
+      const button = page.document.createElement('button');
+      button.textContent = '确定';
+      page.document.body.append(button);
+      const { window } = parseHTML('<body/>');
+      const click = new window.Event('click', { bubbles: true });
+      Object.defineProperty(click, 'isTrusted', { value: true });
+      button.dispatchEvent(click);
+    }
+    if (change === 'storage lost') for (const key of Object.keys(stored)) delete stored[key];
+    const expected = change === 'same' ? 'ready' : 'review_required';
+    const resume = { ...job, resumingPreparation: true };
+    const result = await restart()(resume);
+    assert.equal(result.status, expected, change);
+    assert.equal(clicks, 1, change);
+    assert.equal(creates, 1, change);
+    assert.equal(fills, change === 'same' ? 2 : 1, change);
+    if (change !== 'same') {
+      assert.equal(result.eventId, job.eventId);
+      assert.ok(result.detail);
+      inGroup = true;
+      assert.equal((await restart()(resume)).status, 'review_required');
+    }
+  }
+});
+
+test('legacy event tabs require a verified unopened list before entry', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function prepareFlight(job)'), worker.indexOf('async function submitFlight(job)'));
+  for (const [legacyEntryUnopened, url, expected] of [
+    [false, PLAN_URL, 'review_required'], [true, PLAN_URL + '/create-plan', 'review_required'],
+    [true, PLAN_URL, 'waiting_for_entry'],
+  ]) {
+    const stored = { ['flight-' + job.eventId]: 42 };
+    const chrome = {
+      tabs: { getInGroup: async () => ({ id: 42, status: 'complete', url, active: true }) },
+      storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
+      debugger: { sendCommand: async (_, __, { expression }) => {
+        assert.ok(expression.startsWith('Boolean(')); return { result: { value: false } };
+      } },
+    };
+    const prepare = runInNewContext('let capturing=false; ' + source + '; prepareFlight', {
+      chrome, ...workspaceBindings(chrome), validatePlanJob, PLAN_URL, findPlanEntry, evaluationValue, debuggerSession: { acquire: async () => true, release: async () => {} },
+    });
+    assert.equal((await prepare({ ...job, resumingPreparation: true, legacyEntryUnopened })).status, expected);
+  }
+});
+
+test('a draft moved during the final review cannot be submitted or focused', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function submitFlight(job)'), worker.indexOf('async function openAirinsRealtime(job)'));
+  const tab = { id: 42, url: PLAN_URL + '/create-plan' };
+  let inGroup = true;
+  const stored = {
+    ['flight-' + job.eventId]: tab.id,
+    ['flight-entry-' + job.eventId]: { tabId: tab.id, phase: 'entered' },
+    ['flight-review-' + job.eventId]: { tabId: tab.id, startedAt: 1000 },
+  };
+  const chrome = {
+    tabs: { getInGroup: async () => inGroup ? tab : null },
+    storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
+  };
+  const { submitFlight, openPreparedFlight } = runInNewContext('let capturing=false; ' + source + '; ({submitFlight,openPreparedFlight})', {
+    chrome, ...workspaceBindings(chrome), validateSubmitJob, PLAN_URL, Date: { now: () => 1100 },
+    setTimeout(fn) { inGroup = false; fn(); }, debuggerSession: { release: async () => {} },
+  });
+  await assert.rejects(submitFlight({ ...job, type: 'dji-submit', submit: true }), /核查原任务/);
+  await assert.rejects(openPreparedFlight(job), /核查原任务/);
+  assert.equal(stored['flight-submit-' + job.eventId], undefined);
+});
+
+test('preview, manual review and the next event share one tab; release respects operator edits and platform dialogs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function prepareFlight(job)'), worker.indexOf('async function syncDjiTasks(job)'));
+  const { window, document } = parseHTML('<html><body></body></html>');
+  window.HTMLElement.prototype.getClientRects = () => [1];
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const tab = { id: 54, url: PLAN_URL, status: 'complete', active: true, windowId: 1 };
+  const stored = {};
+  let creates = 0, entryClicks = 0, fills = 0, statusReads = 0;
+  let currentJob = job;
+  const renderList = () => {
+    document.body.innerHTML = '<button>新建计划</button>';
+    document.querySelector('button').onclick = () => {
+      entryClicks++; tab.url = PLAN_URL + '/create-plan';
+      document.body.innerHTML = '<section><input placeholder="请输入计划名称"><label>任务类型</label><button>普通任务</button><label>媒体存储位置</label></section>';
+    };
+  };
+  renderList();
+  const page = { document, getComputedStyle: () => ({ visibility: 'visible' }),
+    location: { get href() { return tab.url; }, set hash(hash) {
+      assert.equal(hash, '#/plan'); tab.url = PLAN_URL; renderList();
+    } },
+  };
+  const chrome = {
+    storage: { local: {
+      get: async keys => keys === null ? { ...stored } : Object.fromEntries([keys].flat().map(k => [k, stored[k]])),
+      set: async values => Object.assign(stored, values),
+      remove: async keys => { for (const key of [keys].flat()) delete stored[key]; },
+    } },
+    tabs: { query: async () => creates ? [tab] : [], create: async () => { creates++; return tab; },
+      sendMessage: async () => {}, getInGroup: async id => id === tab.id ? tab : null },
+    debugger: { sendCommand: async ({ tabId }, _method, { expression }) => {
+      assert.equal(tabId, tab.id);
+      if (expression.startsWith('(' + fillFlightPlan.toString())) {
+        fills++; document.querySelector('input').value = currentJob.name;
+        return { result: { value: { status: 'ready', submitted: false, name: currentJob.name, url: tab.url } } };
+      }
+      if (expression.startsWith('(' + readFlightStatus.toString())) {
+        statusReads++;
+        return { result: { value: { url: tab.url, name: currentJob.name, status: '待执行' } } };
+      }
+      return { result: { value: await runInNewContext(expression, page) } };
+    } },
+  };
+  const djiWorkspace = createDjiWorkspace(chrome, { refresh: async () => {} });
+  const callbacks = runInNewContext('let capturing=false; ' + source + '; ({prepareFlight, watchFlight, releaseFlightWorkspace, releaseReturnedFlightWorkspace})', {
+    chrome, djiWorkspace, eventFlightTab, retirePlanDraft, draftDisposition, matchesLegacyDraft, PLAN_URL, PLAN_RECIPE, validatePlanJob,
+    findPlanEntry, findPlanForm, planDraftGuard, openPlanForm, fillFlightPlan, readFlightSubmissionIssue, readFlightStatus,
+    evaluationValue, evaluateBackgroundRead: (api, id, params) => api.sendCommand({ tabId: id }, 'Runtime.evaluate', params),
+    debuggerSession: { acquire: async () => true, release: async () => {} },
+  });
+  for (const [index, disposition] of ['finish preview', 'operator edit', 'weather dialog', 'returned to list', 'preview left list'].entries()) {
+    const eventId = '00000000-0000-4000-8000-' + String(index + 1).padStart(12, '0');
+    currentJob = { ...job, eventId, name: index && disposition !== 'preview left list' ? '手动巡查-20260922-09-ab123456' : '司空填写演练-20260922-09' };
+    assert.equal((await callbacks.prepareFlight(currentJob)).eventId, eventId);
+    assert.equal((await djiWorkspace.inspect()).key, eventId);
+    const restart = createDjiWorkspace(chrome);
+    await assert.rejects(restart.acquire({ role: 'weather', url: PLAN_URL.replace('#/plan', '#/team') }), /被占用/);
+    assert.equal(await callbacks.releaseFlightWorkspace('other-event'), false);
+    if (disposition === 'preview left list') {
+      assert.equal(await callbacks.releaseReturnedFlightWorkspace(await djiWorkspace.inspect()), false);
+      tab.url = PLAN_URL; renderList();
+      assert.equal(await callbacks.releaseReturnedFlightWorkspace(await djiWorkspace.inspect()), true);
+      assert.equal((await djiWorkspace.inspect()).role, 'idle');
+    } else if (disposition === 'returned to list') {
+      tab.url = PLAN_URL; renderList();
+      assert.equal((await callbacks.watchFlight(currentJob)).status, '待执行');
+      assert.equal(statusReads, 1);
+    } else {
+      if (disposition === 'operator edit') {
+        const click = new window.Event('beforeinput', { bubbles: true });
+        Object.defineProperty(click, 'isTrusted', { value: true });
+        document.querySelector('input').dispatchEvent(click);
+      }
+      if (disposition === 'weather dialog') {
+        document.body.insertAdjacentHTML('beforeend', '<div role="dialog">因天气原因，请确认执行</div>');
+        await assert.rejects(callbacks.watchFlight(currentJob), /天气阻飞/);
+      } else if (index) assert.equal((await callbacks.watchFlight(currentJob)).status, 'waiting_for_draft');
+      const released = await callbacks.releaseFlightWorkspace(eventId);
+      if (disposition === 'finish preview') assert.equal(released, true);
+      else if (disposition === 'operator edit') {
+        assert.equal(released, true);
+        assert.equal((await djiWorkspace.inspect()).role, 'manual');
+        assert.equal(tab.url, PLAN_URL + '/create-plan');
+        tab.url = PLAN_URL; renderList();
+        assert.equal((await djiWorkspace.inspect()).role, 'idle');
+      } else {
+        assert.equal(released, false);
+        assert.equal(tab.url, PLAN_URL + '/create-plan');
+        tab.url = PLAN_URL; renderList();
+        assert.equal(await callbacks.releaseFlightWorkspace(eventId), true);
+      }
+      assert.equal(stored['flight-entry-' + eventId].phase, 'released');
+    }
+    assert.equal(tab.url, PLAN_URL);
+    assert.equal(creates, 1);
+    assert.equal(entryClicks, index + 1);
+    assert.equal(fills, index + 1);
+  }
+});
+
+test('a renamed live original and a missing document token are distinct from a confirmed replacement draft', () => {
+  const { document } = parseHTML('<input placeholder="请输入计划名称" value="新建计划1">');
+  const location = { href: PLAN_URL + '/create-plan' };
+  const disposition = () => runInNewContext('(' + draftDisposition.toString() + ')(url, id, name)', {
+    document, location, url: PLAN_URL, id: job.eventId, name: job.name,
+  });
+  assert.equal(disposition(), 'unknown');
+  document.querySelector('input').value = '其他计划';
+  assert.equal(disposition(), 'foreign');
+  const guard = { eventId: job.eventId, valid: true, operatorTouched: true, check() {} };
+  document[Symbol.for('taizhou.planDraft')] = guard;
+  assert.equal(disposition(), 'operator');
+  guard.replaced = true;
+  assert.equal(disposition(), 'foreign');
 });

@@ -4,7 +4,7 @@ import { ReportEmailDialog } from './ReportEmailDialog';
 import { usePatrolUnread } from '../lib/usePatrolUnread';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { tabKey, type BrowserTab } from '../lib/workspace';
-import { DJI_MEDIA_URL, DJI_PLAN_URL, airinsMissionUrl, beijingTime, djiMediaFolderUrl, flightCharts, isTodayPatrolTask, localFlightDisplay, localFlightTimeDisplay, localFlightMission, flightMinuteTime, localFlightOriginLabel, missionOriginLabel, patrolTasks, visibleReportTasks, type DjiTask, type Mission, type PatrolTask, type CollectedFlight, type FlightSummary, type LocalFlightEvent } from '../lib/flightReport';
+import { DJI_MEDIA_URL, DJI_PLAN_URL, airinsMissionUrl, beijingTime, djiMediaFolderUrl, flightCharts, isTodayPatrolTask, shanghaiDay, localFlightDisplay, preparationRetryAt, localFlightTimeDisplay, localFlightMission, flightMinuteTime, localFlightOriginLabel, missionOriginLabel, patrolTasks, visibleReportTasks, type DjiTask, type Mission, type PatrolTask, type CollectedFlight, type FlightSummary, type LocalFlightEvent } from '../lib/flightReport';
 import { currentWeatherText, rainfallText, type WeatherCheck } from '../lib/weather';
 import type { EmailSettings } from '../lib/email';
 import { recordFrontendError, reportFailureDetail } from '../lib/diagnostics';
@@ -41,14 +41,15 @@ function RecordedWeather({ checks }: { checks: WeatherCheck[] }) {
   const sample = weather.current;
   return <><strong>{sample ? `${currentWeatherText(sample)} · ${sample.airworthy != null ? '机场实测 ' : ''}${measured(sample.temperature, '°C')}` : '当时天气获取不可用'}</strong>{sample && <small>{sample.airworthy != null ? `机场风 ${measured(sample.windSpeed, 'm/s')} · 机场降雨 ${rainfallText(sample)} · 司空预报 ${sample.forecast?.condition ?? '缺测'}` : `风 ${measured(sample.windSpeed, 'm/s')} / 阵风 ${measured(sample.windGusts, 'm/s')} · 降水 ${measured(sample.precipitation, 'mm')}`}</small>}<small>{weather.label} · {weather.reasons.join(' ')}</small><small>{recorded.stage === 'preflight' ? '起飞准备时刻' : '任务创建时刻'}：{beijingTime(checkedAt)}</small><small>天气数据时刻：{sample ? beijingTime(sample.observedAt * 1000) : '未获取'}</small></>;
 }
-function executionStatus(task: PatrolTask): { label: string; tone: 'success' | 'warning' | 'danger' | 'active' } {
+function executionStatus(task: PatrolTask, localState: ReturnType<typeof localFlightDisplay> | null, waiting: boolean): { label: string; tone: 'success' | 'warning' | 'danger' | 'active' } {
   if (task.djiTask) {
     if (task.djiTask.status === '执行成功') return { label: '执行成功', tone: 'success' };
     if (task.djiTask.status === '部分执行') return { label: '部分执行', tone: 'warning' };
     return { label: task.djiTask.status || '执行失败', tone: 'danger' };
   }
-  if (task.localEvent) {
-    const state = localFlightDisplay(task.localEvent).label;
+  if (task.localEvent && localState) {
+    const state = localState.label;
+    if (waiting) return { label: state, tone: 'warning' };
     if (task.localEvent.status === 'completed') return { label: '执行成功', tone: 'success' };
     if (['flying', 'submitting', 'submitted'].includes(task.localEvent.status)) return { label: state, tone: 'active' };
     if (['failed', 'flight_error', 'restricted', 'canceled', 'not_flown'].includes(task.localEvent.status)) return { label: state, tone: 'danger' };
@@ -158,8 +159,8 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
   // first ready tab automatically instead of asking the user to choose a
   // browser tab id that has no business meaning.
   const selectedAir = air[0];
-  // The extension creates a report-owned media tab. Any ready page in this
-  // exact DJI project supplies the session; a media page need not be open.
+  // Any ready page in the project identifies the session. The extension reads
+  // all photos for this report in its shared DJI workspace.
   const selectedDji = dji.find(t => t.session === selectedAir?.session) || dji[0];
   const sourceKey = selectedAir ? tabKey(selectedAir) : '';
   const missionSource = useRef(sourceKey);
@@ -211,7 +212,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       load();
     }
   }, [active, ready, sourceKey, missionLoading, completedEvents]);
-  const syncTasks = async () => {
+  const syncTasks = async (scope: 'automatic' | 'manual') => {
     const platform = selectedDji;
     if (!isTauri() || !mediaReady || !platform || syncLock.current) return null;
     const revision = dataResetRef.current;
@@ -229,13 +230,18 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       // take minutes per report and otherwise delays every subsequent page.
       if (result.historyPending && !result.historyError) return null;
       let sampling = missions;
-      if (ready && selectedAir) {
+      const syncDay = shanghaiDay(Date.now());
+      const starts = result.tasks
+        .filter(t => !t.actualTimeMissing && t.mission.startTime > 0
+          && (scope === 'manual' || shanghaiDay(t.mission.startTime) === syncDay))
+        .map(t => t.mission.startTime);
+      if (ready && selectedAir && (scope === 'manual' || starts.length > 0)) {
         try {
-          const current = () => revision === dataResetRef.current && missionSource.current === samplingSource;
+          const current = () => revision === dataResetRef.current && missionSource.current === samplingSource
+            && (scope === 'manual' || shanghaiDay(Date.now()) === syncDay);
           const fetchPage = (cursor: Mission | null) => invoke<MissionPage>('list_flight_missions', { session: selectedAir.session, tabId: selectedAir.id, cursorId: cursor?.missionId ?? null, cursorTime: cursor?.startTime ?? null });
           const latest = await fetchPage(null);
           if (!current()) return null;
-          const starts = result.tasks.filter(t => !t.actualTimeMissing && t.mission.startTime > 0).map(t => t.mission.startTime);
           const start = starts.length ? Math.min(...starts) : Date.now();
           const cached = airHistory.current;
           const history = cached && cached.key === samplingSource && cached.start <= start && Date.now() - cached.at < 30 * 60_000
@@ -244,7 +250,10 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
           if (history !== cached?.data) airHistory.current = { key: samplingSource, start, at: Date.now(), data: history };
           sampling = [...new Map([...missions, ...history.missions, ...latest.missions].map(m => [m.missionId, m])).values()].sort((a, b) => b.startTime - a.startTime);
           setMissions(items => [...new Map([...items, ...sampling].map(m => [m.missionId, m])).values()].sort((a, b) => b.startTime - a.startTime)); setTotal(latest.total);
-        } catch (e) { setSyncError(`可飞任务同步失败：${e}`); return null; }
+        } catch (e) {
+          if (revision === dataResetRef.current && (scope === 'manual' || shanghaiDay(Date.now()) === syncDay)) setSyncError(`可飞任务同步失败：${e}`);
+          return null;
+        }
       }
       const savedRevision = reportRevision.current;
       const currentReports = await invoke<FlightSummary[]>('list_flight_reports');
@@ -261,7 +270,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
     automaticLock.current = true;
     const revision = dataResetRef.current;
     try {
-      const result = await syncTasks();
+      const result = await syncTasks('automatic');
       if (!result || revision !== dataResetRef.current) return;
       const { platform, sampling, currentReports } = result;
       const pending = visibleReportTasks(patrolTasks(sampling, currentReports, flightEvent, flightRecords, tasksClearedAt ?? 0, result.tasks), result.tasks)
@@ -272,6 +281,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       // Keep report jobs serial, and recheck manual intent after every await.
       for (const task of pending) {
         if (selectedRef.current || lock.current || revision !== dataResetRef.current) break;
+        if (!isTodayPatrolTask(task)) continue;
         attempts.current.set(task.key, Date.now());
         setAutoStatus(state => ({ ...state, [task.key]: task.report ? '正在自动补齐可飞数据…' : '正在自动采集并生成报告…' }));
         setAutoGenerating({ key: task.key, name: task.mission!.missionName });
@@ -282,18 +292,24 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
             if (mission.missionId && (!ready || !selectedAir)) throw new Error('等待可飞连接恢复后收录已关联采样');
             const skipAir = !mission.missionId;
             const data = await invoke<CollectedFlight>('collect_flight_report', { request: {
-              djiSession: platform.session, djiTabId: platform.id,
+              automatic: true, djiSession: platform.session, djiTabId: platform.id,
               mediaKey: task.djiTask?.taskId ?? task.key,
               localEventId: task.localEvent?.id ?? null, withoutAirData: skipAir, noMedia: !!task.djiTask?.noMedia,
               ...(!skipAir ? { sniffSession: selectedAir!.session, sniffTabId: selectedAir!.id } : {}), mission,
             } });
             if (revision !== dataResetRef.current) return;
-            const report = await invoke<FlightSummary>('save_flight_report', { data, charts: flightCharts(data), regenerate: !!task.report });
+            if (!isTodayPatrolTask(task)) {
+              setAutoStatus(state => ({ ...state, [task.key]: '已跨日，可手动生成报告。' }));
+              return;
+            }
+            const report = await invoke<FlightSummary>('save_flight_report', { automatic: true, data, charts: flightCharts(data), regenerate: !!task.report });
             if (revision !== dataResetRef.current) return;
             reportRevision.current++;
             setReports(items => [report, ...items.filter(item => item.id !== report.id)]);
             mediaBlocked.current.delete(task.key);
-            if (!task.report) {
+            if (task.report) {
+              setAutoStatus(state => ({ ...state, [task.key]: '报告已补齐可飞数据' }));
+            } else {
               try {
                 const to = await sendSavedReportEmail(report.id);
                 if (revision === dataResetRef.current) setAutoStatus(state => ({ ...state, [task.key]: `报告已生成，邮件已提交至 ${to}` }));
@@ -303,7 +319,11 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
             }
           } catch (e) {
             if (revision === dataResetRef.current) {
-            recordFrontendError('report.auto_failed', e, reportFailureDetail(task, e));
+              if (!isTodayPatrolTask(task)) {
+                setAutoStatus(state => ({ ...state, [task.key]: '已跨日，可手动生成报告。' }));
+                return;
+              }
+              recordFrontendError('report.auto_failed', e, reportFailureDetail(task, e));
               if (task.djiTask?.mediaReady && /司空媒体无照片：|司空媒体解析失败|照片尚未上传|尚无 Immediate-Media/.test(String(e))) mediaBlocked.current.set(task.key, mediaFingerprint(task));
               setAutoStatus(state => ({ ...state, [task.key]: reportGenerationFailure(task, e) }));
             }
@@ -484,13 +504,18 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
     const { key, mission, report, localEvent, djiTask } = task;
     const blockedMedia = mediaBlocked.current.get(key) === mediaFingerprint(task);
     const currentAutoStatus = mediaBlocked.current.has(key) && !blockedMedia ? '' : autoStatus[key];
-    const displayedAutoStatus = currentAutoStatus ? localizedAutoStatus(currentAutoStatus) : '';
+    let displayedAutoStatus = currentAutoStatus ? localizedAutoStatus(currentAutoStatus) : '';
+    if (displayedAutoStatus.includes('下轮重试') && !isTodayPatrolTask(task)) {
+      displayedAutoStatus = displayedAutoStatus.replace('下轮重试', '历史任务可手动重试');
+    }
     const noPhotos = blockedMedia && currentAutoStatus?.includes('媒体上传已结束，无照片');
     const window = actualWindow(task);
-    const localState = localEvent ? localFlightDisplay(localEvent) : null;
+    const current = !!localEvent && localEvent.id === flightEvent?.id;
+    const waiting = current && preparationRetryAt(localEvent) !== null;
+    const localState = localEvent ? localFlightDisplay(localEvent, current) : null;
     const origin = localEvent ? localFlightOriginLabel(localEvent) : djiTask ? '司空平台任务' : mission?.missionId ? missionOriginLabel(mission) : report?.withoutAirData ? '司空平台任务' : '历史报告';
     const appTask = !!localEvent || origin.startsWith('本应用');
-    const status = executionStatus(task);
+    const status = executionStatus(task, localState, waiting);
     const ended = !!mission?.endTime && mission.endTime <= Date.now() - 60000;
     const planName = mission?.missionName ?? localEvent?.name ?? report?.title ?? '未命名任务';
     const collecting = autoGenerating?.key === key;
@@ -510,12 +535,12 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       <td><span className="task-type">{localEvent?.source === 'auto' ? '自动任务' : localEvent ? '手飞任务' : taskTypeLabel(djiTask?.taskType)}</span><small>{origin}</small></td>
       <td className="task-plan"><strong>{planName}</strong><small>航线：{routeName}</small><span className="task-links">{!!mission?.missionId && link(airinsMissionUrl(mission), '可飞任务')}{djiTask ? link(djiMediaUrl, '司空媒体库') : mission?.missionId || report?.mediaUrl ? link(platformUrl(djiTaskUrl, DJI_MEDIA_URL, 'https://fh.dji.com'), djiTaskUrl ? '司空任务' : '司空平台') : localEvent && localState?.submitted && link(DJI_PLAN_URL, '司空计划')}</span></td>
       <td className="task-media">{djiTask?.noMedia ? <span className="muted">无媒体文件</span> : djiTask ? <>{noPhotos && <small>无照片</small>}<span className={`task-media-state ${djiTask.mediaReady ? 'success' : 'pending'}`}>{djiTask.mediaUploadedCount != null && djiTask.mediaExpectedCount != null ? `媒体文件（${djiTask.mediaUploadedCount}/${djiTask.mediaExpectedCount}）` : djiTask.mediaReady ? '媒体已上传（数量待核对）' : '媒体上传状态待核对'}</span></> : report ? <><span className="task-media-state success">媒体文件（{report.photoCount}/{report.photoCount}）</span><small>{report.photoCount} 张照片</small></> : <span className="muted">未上传</span>}</td>
-      <td className="task-remarks">{remarks.map((remark, index) => <small key={index} className={remark.includes('失败') || remark.includes('异常') ? 'task-warning' : undefined}>{remark}</small>)}{report && <small>已生成报告 · {report.photoCount} 张照片</small>}{displayedAutoStatus && <small className={displayedAutoStatus.includes('失败') || displayedAutoStatus.includes('异常') ? 'task-warning' : undefined}>{displayedAutoStatus}</small>}{legacyTime?.detail && <small>{legacyTime.detail}</small>}{localEvent && legacyTime?.label === '尚无飞行记录' && <small>{legacyTime.label}</small>}{Number.isFinite(legacyObservedAt) && <small>{origin === '本应用 · 自动巡查' ? '触发数据时间' : '任务发起时间'} {beijingTime(legacyObservedAt)}</small>}{localState?.action && <small>{localState.action}</small>}{localEvent?.error && <details className="task-receipt"><summary>查看原始回执</summary><p>{localEvent.error}</p></details>}{localEvent?.status === 'failed' && !localEvent.resolvedAt && <small>请在监测总览的巡查任务模块人工核验后重新发起。</small>}{localEvent?.resolvedAt && <small>结束处理时间 {beijingTime(localEvent.resolvedAt)}</small>}<span className="task-weather task-legacy-details">{localEvent?.weatherChecks?.length ? <RecordedWeather checks={localEvent.weatherChecks} /> : appTask ? '当时天气未记录' : '司空平台任务无需记录天气'}</span></td>
+      <td className="task-remarks">{remarks.map((remark, index) => <small key={index} className={remark.includes('失败') || remark.includes('异常') ? 'task-warning' : undefined}>{remark}</small>)}{report && <small>已生成报告 · {report.photoCount} 张照片</small>}{displayedAutoStatus && <small className={displayedAutoStatus.includes('失败') || displayedAutoStatus.includes('异常') ? 'task-warning' : undefined}>{displayedAutoStatus}</small>}{legacyTime?.detail && <small>{legacyTime.detail}</small>}{localEvent && legacyTime?.label === '尚无飞行记录' && <small>{legacyTime.label}</small>}{Number.isFinite(legacyObservedAt) && <small>{origin === '本应用 · 自动巡查' ? '触发数据时间' : '任务发起时间'} {beijingTime(legacyObservedAt)}</small>}{localState?.action && <small>{localState.action}</small>}{localEvent?.error && <details className="task-receipt"><summary>查看原始回执</summary><p>{localEvent.error}</p></details>}{current && localEvent?.status === 'failed' && !waiting && !localEvent.resolvedAt && <small>请在监测总览的巡查任务模块人工核验后重新发起。</small>}{localEvent?.resolvedAt && <small>结束处理时间 {beijingTime(localEvent.resolvedAt)}</small>}<span className="task-weather task-legacy-details">{localEvent?.weatherChecks?.length ? <RecordedWeather checks={localEvent.weatherChecks} /> : appTask ? '当时天气未记录' : '司空平台任务无需记录天气'}</span></td>
       <td className="task-actions">{report ? <div className="task-action-list"><button className="secondary-button word-report-button" onClick={() => open(report)} title={report.issueCount != null ? `高温疑似问题 ${report.issueCount} 组 · 仅计含最高温度标签的照片组，同组辅助照片与最低温度标签不另计问题` : '问题数量待核对'}>打开 Word{(report.issueCount ?? 0) > 0 && <span className="report-issue-badge" aria-label={`${report.issueCount} 个问题`}>{report.issueCount}</span>}</button><div className="task-action-links"><button className="task-action-link" onClick={() => setEmailReport(report)}>重新发送邮件</button><button className="task-action-link" title="打开此报告所在文件夹并选中 Word 文件" onClick={() => open(report, true)}>打开文件夹</button><button className="task-action-link" disabled={busy || actionLocked || !mission || !ended} title={collecting ? '正在自动采集此任务，请等待采集完成' : anotherCollecting ? '另一任务正在自动采集，请等待采集完成' : !mission ? '历史报告缺少任务资料，请先连接平台刷新任务' : undefined} onClick={() => startReport(task)}>重新生成报告</button></div></div> : djiTask && !djiTask.mediaReady ? <span className="muted">等待媒体上传结束</span> : mission && !ended ? <span className="muted">等待任务结束</span> : mission || localEvent?.status === 'completed' ? <button className="primary-button" disabled={busy || actionLocked} title={collecting ? '正在自动采集此任务，请等待采集完成' : anotherCollecting ? '另一任务正在自动采集，请等待采集完成' : undefined} onClick={() => startReport(task)}>{collecting ? '正在自动采集…' : blockedMedia ? '重新读取媒体' : '生成报告'}</button> : <span className="muted">{localState?.action ?? '—'}</span>}</td>
     </tr>;
   };
   return <div className="report-center">
-    <div className="page-heading"><div><span className="eyebrow">无人机巡飞</span><h2>巡查任务</h2><p>同步本应用及司空平台任务；仅北京时间今天的任务会在媒体上传完成后自动生成 Word 快报，历史任务请手动生成。</p></div><button className="secondary-button" disabled={syncing || missionLoading} onClick={() => mediaReady && selectedDji ? void syncTasks() : ready ? load() : onPrepare()}>{syncing || missionLoading ? '正在读取…' : mediaReady || ready ? '刷新任务' : '重新检查环境'}</button></div>
+    <div className="page-heading"><div><span className="eyebrow">无人机巡飞</span><h2>巡查任务</h2><p>同步本应用及司空平台任务；仅北京时间今天的任务会在媒体上传完成后自动生成 Word 快报，历史任务请手动生成。</p></div><button className="secondary-button" disabled={syncing || missionLoading} onClick={() => mediaReady && selectedDji ? void syncTasks('manual') : ready ? load() : onPrepare()}>{syncing || missionLoading ? '正在读取…' : mediaReady || ready ? '刷新任务' : '重新检查环境'}</button></div>
     {!ready ? <p className="notice">可查看本机已保存的任务与报告；重新检查环境后可读取更多任务；无可飞数据时可单独连接司空生成报告。</p> : !air.length ? <div className="notice"><p>打开可飞历史任务页面后读取巡查任务。</p><button className="secondary-button" onClick={openAir}>打开可飞历史任务 ↗</button></div> : null}
     {!selected && <>{syncMessage && <p role="status" className="notice">{syncMessage}</p>}{syncError && <p role="alert" className="notice warning">{syncError}</p>}{autoGenerating && <p role="status" className="notice">正在后台采集“{autoGenerating.name}”并生成报告，可继续查看任务或打开已有报告。</p>}{message && <p role="status" className="notice">{message}</p>}{error && <p role="alert" className="notice warning">{error}</p>}</>}
     <section className="history-card"><div className="section-heading"><h3>任务列表</h3><span className="muted">{tasks.length} 个任务 · {tasks.filter(t => t.report).length} 份报告</span></div>

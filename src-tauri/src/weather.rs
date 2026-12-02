@@ -193,7 +193,17 @@ fn forecast_wind_direction(cache: &Cache, now: i64) -> Option<f64> {
     if cache.error.is_some() {
         return None;
     }
-    let sample = cache.sample.as_ref()?;
+    sample_forecast_direction(cache.sample.as_ref()?, now)
+}
+
+impl View {
+    pub(crate) fn forecast_direction(&self, now: i64) -> Option<f64> {
+        if self.level == "unknown" { return None; }
+        sample_forecast_direction(self.current.as_ref()?, now)
+    }
+}
+
+fn sample_forecast_direction(sample: &Sample, now: i64) -> Option<f64> {
     let forecast = sample.forecast.as_ref()?;
     if !(0..=120).contains(&(now - sample.fetched_at))
         || !(-60..=MAX_OBSERVATION_AGE).contains(&(now - sample.observed_at))
@@ -205,15 +215,15 @@ fn forecast_wind_direction(cache: &Cache, now: i64) -> Option<f64> {
         .filter(|value| value.is_finite() && (0.0..=360.0).contains(value))
         .map(|value| value.rem_euclid(360.0))
 }
-async fn fetch(app: &tauri::AppHandle) -> Result<Sample, String> {
+async fn fetch(app: &tauri::AppHandle, event_id: &str) -> Result<Sample, String> {
     let bridge = app.state::<crate::bridge::Bridge>();
     let session = bridge.single_session()?;
     let raw = bridge
-        .request(session, -1, json!({"type":"dji-weather"}))
+        .request(session, -1, json!({"type":"dji-weather","preflightEventId":event_id}))
         .await?;
     parse_response(&raw, Utc::now().timestamp())
 }
-pub async fn fetch_for_flight(app: &tauri::AppHandle) -> (View, Option<f64>) {
+pub async fn fetch_for_flight(app: &tauri::AppHandle, event_id: &str) -> (View, Option<f64>) {
     let state = app.state::<Weather>();
     state.refreshing.store(true, Ordering::SeqCst);
     struct Guard<'a>(&'a AtomicBool);
@@ -231,7 +241,11 @@ pub async fn fetch_for_flight(app: &tauri::AppHandle) -> (View, Option<f64>) {
         "开始获取机场天气",
         json!({}),
     );
-    let result = fetch(app).await;
+    let result = fetch(app, event_id).await;
+    if matches!(&result, Err(error) if matches!(error.as_str(), "用户已取消本次作业" | "本次准备任务已结束，已取消浏览器请求。")) {
+        let cache = state.cache.lock().unwrap();
+        return (cached_view(&cache, false), forecast_wind_direction(&cache, Utc::now().timestamp()));
+    }
     crate::runtime_log::record(
         app,
         if result.is_ok() { "info" } else { "warning" },

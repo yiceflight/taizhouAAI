@@ -228,7 +228,7 @@ export function MonitoringPanel({ data, busy, ready, flightReady = ready, starte
       </div>
       <div className="task-policy-note"><span aria-hidden="true">i</span><p>{`执行流程：同步数据并生成超标任务 → 倒计时 ${settings.takeoffDelayMinutes} 分钟 → 填写巡查计划 → 核对 30 秒 → 自动提交起飞请求。`} 天气用于任务记录和风向选线，是否允许起飞由大疆后台决定；禁飞时段不提交起飞请求。</p></div>
       {pending && plan && <div className="task-details-copy"><p>{plan.name} · {plan.observedAt.slice(0, 16)}（北京时间）</p>{plan.sourceHour && <p>绑定小时数据：{plan.sourceHour.slice(0, 16)}（北京时间）</p>}
-        {plan.status === 'uncertain' && plan.error && <details><summary>查看原始回执</summary><p>{plan.error}</p></details>}
+        {(plan.status === 'uncertain' || plan.retryAt) && plan.error && <details><summary>查看原始回执</summary><p>{plan.error}</p></details>}
       </div>}
       {pending && plan && !plan.preview && ['review_pending', 'ready', 'submitted', 'uncertain', 'flying', 'paused'].includes(plan.status) && <div className="task-details-copy" role="status">
         {plan.statusCheckedAt ? <p>最近核查：{new Date(plan.statusCheckedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {plan.statusCheckError ? '核查未完成' : plan.status === 'uncertain' ? '已读取司空任务，起飞结果仍待核查' : '已更新任务状态'}</p> : <p>尚未取得司空状态核查结果。</p>}

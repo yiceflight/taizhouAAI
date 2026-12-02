@@ -27,7 +27,6 @@ pub(crate) const ADDRESS: &str = if crate::environment::IS_TEST {
 } else {
     env!("BRIDGE_PROD_ADDRESS")
 };
-const HEALTH_REQUEST_TIMEOUT_SECS: u64 = 35;
 fn session_count_error(total: usize, compatible: usize) -> String {
     if crate::environment::IS_TEST {
         return test_session_error(total, compatible);
@@ -61,6 +60,8 @@ const MAX_PARALLEL_REPORTS: usize = 1;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     pub id: i64,
     pub title: String,
     pub url: String,
@@ -79,11 +80,57 @@ struct Heartbeat {
     parallel_reports: bool,
     #[serde(default, rename = "parallelReads")]
     parallel_reads: bool,
+    #[serde(default, rename = "djiWorkspaceOwner")]
+    workspace_owner: Option<WorkspaceOwner>,
+    #[serde(flatten)]
+    activity: WorkerActivity,
+}
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct WorkerActivity {
+    active_workspace: bool,
+    active_read_count: usize,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum WorkspaceOwner {
+    Draft { #[serde(rename = "eventId")] event_id: String },
+    Media { #[serde(rename = "mediaKey")] media_key: String },
+    Manual,
+}
+impl WorkspaceOwner {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Draft { event_id } => Uuid::parse_str(event_id).is_ok(),
+            Self::Media { media_key } => !media_key.is_empty() && media_key.len() <= 240
+                && media_key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
+            Self::Manual => true,
+        }
+    }
+    fn allows(&self, job: &Value) -> bool {
+        if !workspace_job(job) || health_job(job) { return true; }
+        match self {
+            Self::Draft { event_id } => matches!(job["type"].as_str(), Some("dji-prepare" | "dji-submit" | "dji-open-prepared" | "dji-status"))
+                && job["eventId"].as_str() == Some(event_id),
+            Self::Media { media_key } => report_job(job) && job["mediaKey"].as_str() == Some(media_key),
+            Self::Manual => false,
+        }
+    }
+}
+
+fn workspace_job(job: &Value) -> bool {
+    let kind = job["type"].as_str().unwrap_or_default();
+    kind.starts_with("dji-") || report_job(job) || job["djiWorkspace"] == true
+        || (kind == "open-business-site" && job["url"].as_str().is_some_and(dji_url))
+}
+fn dji_url(url: &str) -> bool {
+    tauri::Url::parse(url).is_ok_and(|u| u.origin().ascii_serialization() == "https://fh.dji.com")
 }
 struct Client {
     version: String,
     tabs: Vec<BrowserTab>,
     last_seen: Instant,
+    activity: WorkerActivity,
 }
 struct Pending {
     image_base64: String,
@@ -104,9 +151,34 @@ struct Inner {
     instance_id: String,
     logger: Option<crate::runtime_log::RuntimeLog>,
     readiness: Option<crate::readiness::Readiness>,
+    flight_db_path: Option<std::path::PathBuf>,
+    workspace_owners: HashMap<String, WorkspaceOwner>,
+    retiring_workspaces: std::collections::HashSet<String>,
+    media_lock: Arc<tokio::sync::Mutex<()>>,
+    active_media: Option<(String, String)>,
+}
+
+pub(crate) struct MediaCollection {
+    bridge: Bridge,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+impl Drop for MediaCollection {
+    fn drop(&mut self) {
+        self.bridge.0.lock().unwrap().active_media = None;
+    }
 }
 #[derive(Clone)]
 pub struct Bridge(Arc<Mutex<Inner>>);
+struct QueuedRequest<'a> {
+    bridge: &'a Bridge,
+    id: &'a str,
+}
+impl Drop for QueuedRequest<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.bridge.0.lock().unwrap();
+        if inner.pending.get(self.id).is_some_and(|p| !p.sent) { inner.pending.remove(self.id); }
+    }
+}
 impl Default for Bridge {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(Inner {
@@ -192,6 +264,10 @@ fn prune(inner: &mut Inner) {
     inner
         .clients
         .retain(|_, client| client.last_seen.elapsed() < TTL);
+    inner.workspace_owners.retain(|session, _| inner.clients.contains_key(session));
+    inner.retiring_workspaces.retain(|session| inner.clients.contains_key(session));
+    let now = chrono::Utc::now().timestamp_millis();
+    inner.pending.retain(|_, p| !(p.sent && p.result.is_closed() && p.job["expiresAt"].as_i64().is_some_and(|deadline| deadline <= now)));
 }
 async fn heartbeat(
     State(bridge): State<Bridge>,
@@ -204,6 +280,7 @@ async fn heartbeat(
     if Uuid::parse_str(&input.session).is_err()
         || input.version.len() > 32
         || input.tabs.len() > 100
+        || input.workspace_owner.as_ref().is_some_and(|owner| !owner.valid())
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -215,6 +292,10 @@ async fn heartbeat(
     let tabs = input
         .tabs
         .into_iter()
+        .map(|mut tab| {
+            tab.purpose = tab.purpose.filter(|role| role.len() <= 160 && !role.chars().any(char::is_control));
+            tab
+        })
         .filter(|tab| {
             tab.id >= 0 && allowed_url(&tab.url) && tab.url.len() < 8192 && tab.title.len() < 4096
         })
@@ -225,6 +306,7 @@ async fn heartbeat(
             version: input.version.clone(),
             tabs,
             last_seen: Instant::now(),
+            activity: input.activity,
         },
     );
     // Keep old-version heartbeats visible so the UI can explain the required
@@ -238,11 +320,35 @@ async fn heartbeat(
             "minimumExtensionVersion": crate::readiness::MIN_VERSION }),
         ));
     }
+    let release = input.workspace_owner.as_ref().filter(|owner| match owner {
+        WorkspaceOwner::Manual => false,
+        WorkspaceOwner::Media { media_key } => !inner.active_media.as_ref().is_some_and(|(session, key)| session == &input.session && key == media_key),
+        WorkspaceOwner::Draft { event_id } => inner.flight_db_path.as_deref().and_then(|path| {
+            let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+            db.busy_timeout(Duration::ZERO).ok()?;
+            crate::flight::draft_workspace_releasable(&db, event_id).ok()
+        }) == Some(true),
+    }).cloned();
+    if let Some(owner) = input.workspace_owner {
+        inner.workspace_owners.insert(input.session.clone(), owner);
+    } else { inner.workspace_owners.remove(&input.session); }
+    if release.is_some() { inner.retiring_workspaces.insert(input.session.clone()); }
+    else { inner.retiring_workspaces.remove(&input.session); }
+    let workspace_busy = active_workspace_job(&inner, &input.session);
+    // After a desktop restart the extension may still be completing an image or
+    // a form request from the previous process. Wait for its idle heartbeat.
+    let release = release.filter(|_| !input.busy && !workspace_busy);
+    let owner = inner.workspace_owners.get(&input.session).cloned();
+    for p in inner.pending.values_mut().filter(|p| p.session == input.session && !p.sent && preflight_id(&p.job).is_some()) {
+        if workspace_busy || owner.as_ref().is_some_and(|owner| !owner.allows(&p.job)) {
+            p.job["queuedForWorkspace"] = json!(true);
+        }
+    }
     // A worker executing a batch still renews its lease and tab inventory,
     // without claiming more work that it cannot execute yet.
     if input.busy && !input.parallel_reads {
         return Ok(Json(
-            json!({ "ok": true, "jobs": [], "keepAliveSupported": true }),
+            json!({ "ok": true, "jobs": [], "keepAliveSupported": true, "djiWorkspaceSupported":true, "releaseDjiWorkspaceOwner":release }),
         ));
     }
     let jobs = if input.parallel_reads {
@@ -266,7 +372,7 @@ async fn heartbeat(
         }
     }
     Ok(Json(
-        json!({ "ok": true, "jobs": jobs, "keepAliveSupported": true, "singleJobSupported": true, "parallelReadsSupported": true }),
+        json!({ "ok": true, "jobs": jobs, "keepAliveSupported": true, "singleJobSupported": true, "parallelReadsSupported": true, "djiWorkspaceSupported":true, "releaseDjiWorkspaceOwner":release }),
     ))
 }
 
@@ -328,15 +434,55 @@ fn browser_job_message(event: &str, kind: &str, success: Option<bool>) -> String
 fn read_job(job: &Value) -> bool {
     matches!(job["type"].as_str(), Some("site-health" | "jiangsu-health" | "airins-health-open" | "dji-health-open" | "jiangsu-hourly" | "dji-routes" | "capture"))
 }
+fn preflight_id(job: &Value) -> Option<&str> {
+    match job["type"].as_str()? {
+        "dji-prepare" => job["eventId"].as_str(),
+        "dji-weather" => job["preflightEventId"].as_str(),
+        _ => None,
+    }
+}
+fn allowed_by_workspace(inner: &Inner, pending: &Pending) -> bool {
+    !workspace_job(&pending.job) || (!inner.retiring_workspaces.contains(&pending.session) || health_job(&pending.job))
+        && inner.workspace_owners.get(&pending.session).is_none_or(|owner| owner.allows(&pending.job))
+}
+fn active_workspace_job(inner: &Inner, session: &str) -> bool {
+    inner.clients.get(session).is_some_and(|client| client.activity.active_workspace)
+        || inner.pending.values().any(|p| p.session == session && p.sent && workspace_job(&p.job))
+}
+fn available_read_slots(inner: &Inner, session: &str) -> usize {
+    let worker = inner.clients.get(session).map_or(0, |client| client.activity.active_read_count);
+    let dispatched = inner.pending.values().filter(|p| p.session == session && p.sent && read_job(&p.job)).count();
+    // A renderer can still be executing after a native timeout or restart.
+    // During delivery the bridge may instead know about work not yet seen by Chrome.
+    MAX_PARALLEL_READS.saturating_sub(worker.max(dispatched))
+}
+fn queue_priority(inner: &Inner, p: &Pending) -> (bool, u8) {
+    let owned = workspace_job(&p.job) && !health_job(&p.job) && inner.workspace_owners.get(&p.session).is_some_and(|owner| owner.allows(&p.job));
+    let rank = match (owned, p.job["type"].as_str()) {
+        (true, Some("dji-submit")) => 0,
+        (true, Some("dji-prepare")) => 1,
+        (true, Some("dji-status" | "dji-open-prepared")) => 2,
+        _ => job_priority(&p.job),
+    };
+    (!owned, rank)
+}
 fn claim_parallel_reads(inner: &mut Inner, session: &str, worker_busy: bool) -> Vec<Value> {
     let now = chrono::Utc::now().timestamp_millis();
     let serial_busy = worker_busy || inner.pending.values().any(|p| p.session == session && p.sent && !read_job(&p.job));
+    let workspace_busy = active_workspace_job(inner, session);
+    let read_slots = available_read_slots(inner, session);
     let mut candidates: Vec<_> = inner.pending.iter()
-        .filter(|(_, p)| p.session == session && !p.sent && p.job["expiresAt"].as_i64().is_none_or(|at| at > now))
-        .map(|(id, p)| (id.clone(), job_priority(&p.job), p.queued_at, read_job(&p.job), report_job(&p.job)))
+        .filter(|(_, p)| p.session == session && !p.sent && allowed_by_workspace(inner, p)
+            && (!workspace_busy || !workspace_job(&p.job)) && p.job["expiresAt"].as_i64().is_none_or(|at| at > now))
+        .map(|(id, p)| (id.clone(), queue_priority(inner, p), p.queued_at, read_job(&p.job), report_job(&p.job)))
         .collect();
     candidates.sort_by_key(|(_, priority, queued, _, _)| (*priority, *queued));
-    let mut selected: Vec<_> = candidates.iter().filter(|c| c.3).take(MAX_PARALLEL_READS).map(|c| c.0.clone()).collect();
+    let mut workspace_selected = false;
+    candidates.retain(|(id, _, _, read, _)| {
+        if (serial_busy && !read) || (*read && read_slots == 0) { return false; }
+        !workspace_job(&inner.pending[id].job) || !std::mem::replace(&mut workspace_selected, true)
+    });
+    let mut selected: Vec<_> = candidates.iter().filter(|c| c.3).take(read_slots).map(|c| c.0.clone()).collect();
     if !serial_busy {
         let serial: Vec<_> = candidates.iter().filter(|c| !c.3).collect();
         if let Some(first) = serial.first() {
@@ -347,11 +493,45 @@ fn claim_parallel_reads(inner: &mut Inner, session: &str, worker_busy: bool) -> 
     selected.into_iter().filter_map(|id| dispatch(inner, id)).collect()
 }
 fn dispatch(inner: &mut Inner, id: String) -> Option<Value> {
+    let pending = inner.pending.get(&id)?;
+    if !allowed_by_workspace(inner, pending) || workspace_job(&pending.job) && active_workspace_job(inner, &pending.session) {
+        return None;
+    }
+    let protect_page = inner.workspace_owners.contains_key(&pending.session) && workspace_job(&pending.job) && health_job(&pending.job);
     let p = inner.pending.get_mut(&id)?;
+    // A slow browser can claim a report read after midnight, even if the
+    // caller queued it while the flight still belonged to today.
+    let eligible = if let Some(start) = p.job.as_object_mut()?.remove("automaticReportStart").and_then(|v| v.as_i64()) {
+        crate::flight_report::require_report_day(true, start, chrono::Utc::now())
+    } else if p.job["type"] == "dji-prepare" || (p.job["queuedForWorkspace"] == true && preflight_id(&p.job).is_some()) {
+        // A session/queue failure is still before handoff. Persist the reservation
+        // before Chrome can see this request, even if the app immediately quits.
+        inner.flight_db_path.as_deref().ok_or_else(|| "巡查任务数据库尚未就绪。".to_string()).and_then(|path| {
+            let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| e.to_string())?;
+            // A busy database can retry the same preparation without delaying unrelated heartbeats.
+            db.busy_timeout(Duration::ZERO).map_err(|e| e.to_string())?;
+            let event_id = preflight_id(&p.job).ok_or("本次准备任务缺少事件 ID。")?;
+            if p.job["queuedForWorkspace"] == true {
+                crate::flight::recheck_queued_preflight(&db, event_id, crate::monitoring::now())?;
+            }
+            if p.job["type"] == "dji-prepare" { crate::flight::mark_preparation_delivered(&db, event_id)?; }
+            Ok(())
+        })
+    } else { Ok(()) };
+    if let Err(error) = eligible {
+        let mut failed = inner.pending.remove(&id)?;
+        if let Some(started) = failed.dispatched.take() { let _ = started.send(()); }
+        let _ = failed.result.send(Err(error));
+        return None;
+    }
     p.sent = true;
     p.job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + p.execution_timeout as i64 * 1000);
     if let Some(started) = p.dispatched.take() { let _ = started.send(()); }
     let mut job = p.job.clone();
+    job.as_object_mut()?.remove("preflightEventId");
+    job.as_object_mut()?.remove("queuedForWorkspace");
+    if protect_page { job["refreshPage"] = json!(false); }
     job["id"] = json!(id);
     job["tabId"] = json!(p.tab_id);
     Some(job)
@@ -364,12 +544,21 @@ fn claim_jobs(inner: &mut Inner, session: &str, single: bool, parallel_reports: 
         return vec![];
     }
     let now = chrono::Utc::now().timestamp_millis();
+    let workspace_busy = active_workspace_job(inner, session);
     let mut candidates: Vec<_> = inner.pending.iter()
         .filter(|(_, p)| p.session == session && !p.sent
+            && allowed_by_workspace(inner, p) && (!workspace_busy || !workspace_job(&p.job))
             && p.job["expiresAt"].as_i64().is_none_or(|at| at > now))
-        .map(|(id, p)| (id.clone(), job_priority(&p.job), p.queued_at, report_job(&p.job)))
+        .map(|(id, p)| (id.clone(), queue_priority(inner, p), p.queued_at, report_job(&p.job)))
         .collect();
     candidates.sort_by_key(|(_, priority, queued_at, _)| (*priority, *queued_at));
+    let mut read_slots = available_read_slots(inner, session);
+    candidates.retain(|(id, _, _, _)| {
+        if !read_job(&inner.pending[id].job) { return true; }
+        if read_slots == 0 { return false; }
+        read_slots -= 1;
+        true
+    });
     let selected_ids: Vec<String>;
     if parallel_reports {
         // Keep all side-effectful and health work serial. Only report media
@@ -381,7 +570,9 @@ fn claim_jobs(inner: &mut Inner, session: &str, single: bool, parallel_reports: 
         if available_reports == 0 || active_reports > 0 {
             return vec![];
         }
-        if let Some((id, _, _, _)) = candidates.iter().find(|(_, _, _, is_report)| !*is_report) {
+        if let Some((id, (false, _), _, true)) = candidates.first() {
+            selected_ids = vec![id.clone()];
+        } else if let Some((id, _, _, _)) = candidates.iter().find(|(_, _, _, is_report)| !*is_report) {
             selected_ids = vec![id.clone()];
         } else {
             selected_ids = candidates.iter().filter(|(_, _, _, is_report)| *is_report).take(available_reports).map(|(id, _, _, _)| id.clone()).collect();
@@ -532,8 +723,28 @@ async fn health_progress(State(bridge): State<Bridge>, headers: HeaderMap, Json(
 }
 
 impl Bridge {
+    pub(crate) async fn begin_media_collection(&self, session: &str, key: String) -> MediaCollection {
+        let lock = self.0.lock().unwrap().media_lock.clone();
+        let guard = lock.lock_owned().await;
+        self.0.lock().unwrap().active_media = Some((session.to_owned(), key));
+        MediaCollection { bridge: self.clone(), _guard: guard }
+    }
+    pub(crate) fn owns_draft(&self, id: &str) -> bool {
+        self.0.lock().unwrap().workspace_owners.values().any(|owner|
+            matches!(owner, WorkspaceOwner::Draft { event_id } if event_id == id))
+    }
+    pub(crate) fn cancel_queued_flight(&self, event_id: &str) {
+        let mut inner = self.0.lock().unwrap();
+        let mut removed = inner.pending.extract_if(|_, p| !p.sent &&
+            ((p.job["type"] == "dji-prepare" && p.job["eventId"] == event_id) || p.job["preflightEventId"] == event_id));
+        for (_, mut pending) in &mut removed {
+            if let Some(started) = pending.dispatched.take() { let _ = started.send(()); }
+            let _ = pending.result.send(Err("用户已取消本次作业".into()));
+        }
+    }
     pub fn start(&self, app: tauri::AppHandle) {
         use tauri::Manager;
+        self.0.lock().unwrap().flight_db_path = app.path().app_data_dir().ok().map(|path| path.join("monitoring.sqlite3"));
         self.0.lock().unwrap().readiness = Some(app.state::<crate::readiness::Readiness>().inner().clone());
         self.0.lock().unwrap().logger = Some(
             app.state::<crate::runtime_log::RuntimeLog>()
@@ -682,11 +893,12 @@ impl Bridge {
         name: &str,
         route: &crate::flight::FlightRoute,
         auto_submit: bool,
+        origin: crate::flight::DraftPhase,
     ) -> Result<Value, String> {
-        self.flight_job(event_id, name, route, false, auto_submit).await
+        self.flight_job(event_id, name, route, Some(origin), auto_submit).await
     }
     pub async fn submit_flight(&self, event_id: &str, name: &str, route: &crate::flight::FlightRoute) -> Result<Value, String> {
-        self.flight_job(event_id, name, route, true, false).await
+        self.flight_job(event_id, name, route, None, false).await
     }
     pub async fn sync_flight_routes(&self) -> Result<Value, String> {
         let session = {
@@ -736,7 +948,7 @@ impl Bridge {
         event_id: &str,
         name: &str,
         route: &crate::flight::FlightRoute,
-        submit: bool,
+        preparation: Option<crate::flight::DraftPhase>,
         auto_submit: bool,
     ) -> Result<Value, String> {
         let session = {
@@ -754,12 +966,15 @@ impl Bridge {
             }
             sessions.remove(0)
         };
-        self.request(
-            session,
-            -1,
-            json!({"type": if submit { "dji-submit" } else { "dji-prepare" }, "eventId":event_id, "name":name, "route":route.name, "routeId":route.route_id, "folderPath":route.folder_path, "submit":submit, "autoSubmit":auto_submit}),
-        )
-        .await
+        let submit = preparation.is_none();
+        let mut job = json!({"type": if submit { "dji-submit" } else { "dji-prepare" }, "eventId":event_id, "name":name, "route":route.name, "routeId":route.route_id, "folderPath":route.folder_path, "submit":submit, "autoSubmit":auto_submit});
+        if let Some(origin) = preparation {
+            job["resumingPreparation"] = json!(origin != crate::flight::DraftPhase::New);
+            if origin == crate::flight::DraftPhase::LegacyEntryUnopened {
+                job["legacyEntryUnopened"] = json!(true);
+            }
+        }
+        self.request(session, -1, job).await
     }
     pub fn health_checks(&self) -> Vec<Value> {
         let inner = self.0.lock().unwrap();
@@ -777,7 +992,7 @@ impl Bridge {
             };
             Some(json!({"id":site,"message":if p.sent { p.job["healthProgress"].as_str().unwrap_or("插件已接收，等待网站验证结果") } else { "等待浏览器插件接收验证任务" },
                 "elapsedSeconds":p.queued_at.elapsed().as_secs(),
-                "remainingSeconds":((p.job["expiresAt"].as_i64().unwrap_or(0) - chrono::Utc::now().timestamp_millis()).max(0) + 999) / 1000,
+                "remainingSeconds":p.job["expiresAt"].as_i64().map(|deadline| ((deadline - chrono::Utc::now().timestamp_millis()).max(0) + 999) / 1000),
                 "dispatched":p.sent}))
         }).collect()
     }
@@ -819,24 +1034,28 @@ impl Bridge {
             120
         } else if job["type"] == "dji-tasks" {
             65 // Reload, wait for the plan table, then read the bounded task batch.
+        } else if job["type"] == "dji-prepare" {
+            // Each entry probe can yield immediately. Once the form is ready,
+            // allow the bounded field checks and receipt to finish on slow PCs.
+            180
         } else if job["type"] == "dji-weather" {
             // 25s navigation + 50s page read + focus cleanup and bridge delivery.
             85
-        } else if job["type"] == "dji-routes"
-        {
-            // This budget starts at delivery, separately from queue waiting.
-            // Read-only checks run independently of the serial browser lane.
-            HEALTH_REQUEST_TIMEOUT_SECS
+        } else if job["type"] == "dji-routes" {
+            // Allow the workspace to navigate, refresh the SPA and then read
+            // the route catalogue within the same delivery on a slow machine.
+            90
         } else {
             100
         };
         let business_site = crate::readiness::business_site(&job);
         let (tx, rx) = oneshot::channel();
-        let (started_tx, started_rx) = oneshot::channel();
+        let (started_tx, mut started_rx) = oneshot::channel();
+        let wait_for_workspace;
         {
             let mut inner = self.0.lock().unwrap();
             prune(&mut inner);
-            if !read_job(&job) && inner.pending.values().filter(|p| !read_job(&p.job)).count() >= 8 {
+            if !workspace_job(&job) && !read_job(&job) && inner.pending.values().filter(|p| !workspace_job(&p.job) && !read_job(&p.job)).count() >= 8 {
                 return Err("采集任务过多，请稍后重试。".into());
             }
             let client = inner
@@ -846,7 +1065,7 @@ impl Bridge {
             if !crate::readiness::compatible(&client.version) {
                 return Err(format!("浏览器插件必须更新：当前 v{}，需要 v{} 或以上。请在 Chrome 扩展管理页重新加载插件。", client.version, crate::readiness::MIN_VERSION));
             }
-            if job["type"] != "open-business-site"
+            if !report_job(&job) && job["type"] != "open-business-site"
                 && job["type"] != "dji-prepare"
                 && job["type"] != "dji-submit"
                 && job["type"] != "dji-open-prepared"
@@ -886,17 +1105,20 @@ impl Bridge {
                 )
             {
                 return Err(if job["type"] == "dji-routes" { "司空航线同步参数无效。" } else { "司空任务同步参数无效。" }.into());
-            } else if (job["type"] == "airins-health-open"
-                || job["type"] == "dji-health-open"
-                || job["type"] == "dji-weather")
+            } else if (job["type"] == "airins-health-open" || job["type"] == "dji-health-open")
                 && (tab_id != -1 || job.as_object().is_none_or(|value| value.len() != 1))
             {
+                return Err("后台网站验证任务参数无效。".into());
+            } else if job["type"] == "dji-weather" && (tab_id != -1 || job.as_object().is_none_or(|obj| {
+                obj.keys().any(|k| !matches!(k.as_str(), "type" | "preflightEventId"))
+                    || obj.get("preflightEventId").is_some_and(|id| id.as_str().is_none_or(|id| Uuid::parse_str(id).is_err()))
+            })) {
                 return Err("后台网站验证任务参数无效。".into());
             } else if job["type"] == "jiangsu-health"
                 && (tab_id < -1 || job.as_object().is_none_or(|value| value.len() != 1))
             {
                 return Err("江苏大气站验证任务参数无效。".into());
-            } else if job["type"] != "open-business-site"
+            } else if !report_job(&job) && job["type"] != "open-business-site"
                 && job["type"] != "dji-tasks"
                 && job["type"] != "dji-routes"
                 && job["type"] != "airins-realtime"
@@ -909,7 +1131,24 @@ impl Bridge {
                 return Err("司空任务类型与提交标记不匹配。".into());
             }
             let mut job = job;
-            job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + 120_000);
+            if let Some(id) = preflight_id(&job) {
+                if let Some(path) = inner.flight_db_path.as_deref() {
+                    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+                    db.busy_timeout(Duration::ZERO).map_err(|e| e.to_string())?;
+                    let active: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM monitor_settings WHERE key='flight_event'
+                        AND json_extract(value,'$.id')=? AND json_extract(value,'$.status')='preparing')", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
+                    if !active { return Err("本次准备任务已结束，已取消浏览器请求。".into()); }
+                }
+                if active_workspace_job(&inner, &session) || inner.workspace_owners.get(&session).is_some_and(|owner| !owner.allows(&job)) {
+                    job["queuedForWorkspace"] = json!(true);
+                }
+            }
+            if matches!(job["type"].as_str(), Some("site-health" | "capture"))
+                && client.tabs.iter().any(|tab| tab.id == tab_id && dji_url(&tab.url)) {
+                job["djiWorkspace"] = json!(true);
+            }
+            wait_for_workspace = workspace_job(&job);
+            if !wait_for_workspace { job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + 120_000); }
             inner.pending.insert(
                 id.clone(),
                 Pending {
@@ -925,12 +1164,21 @@ impl Bridge {
                 },
             );
         }
+        // A caller can close while this job waits on somebody else's draft.
+        // Once delivered, keep the browser operation reserved until its receipt or expiry.
+        let _queued = QueuedRequest { bridge: self, id: &id };
         // Queue waiting and actual execution have separate deadlines.
-        match tokio::time::timeout(Duration::from_secs(120), started_rx).await {
-            Ok(Ok(())) => {},
-            other => {
-                self.0.lock().unwrap().pending.remove(&id);
-                return Err(if other.is_err() { "浏览器任务排队超时，尚未执行网站检查，请稍后重试。" } else { "采集连接已中断。" }.into());
+        loop {
+            match tokio::time::timeout(Duration::from_secs(120), &mut started_rx).await {
+                Ok(Ok(())) => break,
+                other => {
+                    let mut inner = self.0.lock().unwrap();
+                    if other.is_err() && wait_for_workspace && inner.clients.get(&session).is_some_and(|c| c.last_seen.elapsed() < TTL) {
+                        continue;
+                    }
+                    inner.pending.remove(&id);
+                    return Err(if other.is_err() && !wait_for_workspace { "浏览器任务排队超时，尚未执行网站检查，请稍后重试。" } else { "采集连接已中断。" }.into());
+                }
             }
         }
         let started = Instant::now();
@@ -945,7 +1193,9 @@ impl Bridge {
             inner.readiness.clone()
         };
         if let (Some(site), Some(state)) = (business_site, readiness) {
-            state.business_receipt(site, &session, started, &result);
+            if !result.as_ref().is_ok_and(|data| data["status"] == "waiting_for_draft") {
+                state.business_receipt(site, &session, started, &result);
+            }
         }
         result
     }
@@ -958,6 +1208,247 @@ pub fn get_bridge_status(bridge: tauri::State<'_, Bridge>) -> BridgeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_fixture(inner: &mut Inner, session: &str, id: &str, job: Value) -> oneshot::Receiver<Result<Value, String>> {
+        let (result, receipt) = oneshot::channel();
+        inner.pending.insert(id.into(), Pending {
+            image_base64: String::new(), session: session.into(), tab_id: -1, sent: false,
+            queued_at: Instant::now() - Duration::from_secs(3600), dispatched: None, execution_timeout: 35, job, result,
+        });
+        receipt
+    }
+
+    #[test]
+    fn draft_owner_keeps_all_navigation_queued_and_services_other_sites_and_in_place_health() {
+        let mut inner = Inner::default();
+        let session = "local";
+        let id = "event";
+        inner.workspace_owners.insert(session.into(), WorkspaceOwner::Draft { event_id: id.into() });
+        for (key, job) in [
+            ("tasks", json!({"type":"dji-tasks"})), ("routes", json!({"type":"dji-routes"})),
+            ("weather", json!({"type":"dji-weather"})), ("media", json!({"type":"flight-dji-image","mediaKey":"m"})),
+            ("open", json!({"type":"open-business-site","url":"https://fh.dji.com/"})),
+            ("other", json!({"type":"dji-submit","eventId":"other"})),
+            ("snapshot", json!({"type":"capture","djiWorkspace":true})),
+            ("submit", json!({"type":"dji-submit","eventId":id})),
+            ("health", json!({"type":"dji-health-open"})), ("map", json!({"type":"jiangsu-hourly"})),
+        ] { let _receipt = queue_fixture(&mut inner, session, key, job); }
+        let jobs = claim_parallel_reads(&mut inner, session, false);
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().any(|job| job["id"] == "map"));
+        assert!(jobs.iter().any(|job| job["id"] == "submit"));
+        assert!(claim_parallel_reads(&mut inner, session, false).is_empty());
+        inner.pending.remove("submit");
+        let health = claim_parallel_reads(&mut inner, session, false);
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0]["id"], "health");
+        assert_eq!(health[0]["refreshPage"], false);
+        inner.pending.remove("health");
+        assert!(claim_parallel_reads(&mut inner, session, false).is_empty());
+        inner.workspace_owners.remove(session);
+        let jobs = claim_parallel_reads(&mut inner, session, false);
+        assert_eq!(jobs.len(), 1, "a free workspace still admits only one shared-page operation");
+        assert!(jobs[0]["expiresAt"].as_i64().unwrap() > chrono::Utc::now().timestamp_millis());
+    }
+
+    #[test]
+    fn worker_activity_preserves_workspace_and_read_capacity_after_native_timeout_or_restart() {
+        tauri::async_runtime::block_on(async {
+            for parallel in [true, false] {
+                let bridge = Bridge::default();
+                let session = Uuid::new_v4().to_string();
+                let mut headers = HeaderMap::new();
+                for (key, value) in [("origin", ORIGIN), ("host", ADDRESS), ("x-taizhou-bridge","1")] {
+                    headers.insert(key, value.parse().unwrap());
+                }
+                let beat = |activity: Option<(bool, usize)>| {
+                    let mut input = json!({"session":session,"version":crate::readiness::MIN_VERSION,"tabs":[],"parallelReads":parallel});
+                    if let Some((workspace, count)) = activity {
+                        input["activeWorkspace"] = json!(workspace);
+                        input["activeReadCount"] = json!(count);
+                    }
+                    heartbeat(State(bridge.clone()), headers.clone(), Json(serde_json::from_value(input).unwrap()))
+                };
+                {
+                    let mut inner = bridge.0.lock().unwrap();
+                    let _ = queue_fixture(&mut inner, &session, "weather", json!({"type":"dji-weather"}));
+                    for id in ["air1", "air2", "air3", "air4"] {
+                        let _ = queue_fixture(&mut inner, &session, id, json!({"type":"airins-health-open"}));
+                    }
+                }
+                // The desktop restarted. Chrome is still executing a workspace read and another site's read.
+                let first = beat(Some((true, 2))).await.unwrap().0;
+                assert_eq!(first["jobs"].as_array().unwrap().len(), 1);
+                assert_eq!(first["jobs"][0]["type"], "airins-health-open");
+                {
+                    let mut inner = bridge.0.lock().unwrap();
+                    // A timeout removes the native receipt while Chrome still has all three slots occupied.
+                    inner.pending.remove(first["jobs"][0]["id"].as_str().unwrap());
+                }
+                assert!(beat(Some((true, 3))).await.unwrap().0["jobs"].as_array().unwrap().is_empty());
+                let free = beat(Some((false, 2))).await.unwrap().0;
+                assert_eq!(free["jobs"].as_array().unwrap().len(), 2);
+                assert!(free["jobs"].as_array().unwrap().iter().any(|job| job["id"] == "weather"));
+                {
+                    let mut inner = bridge.0.lock().unwrap();
+                    for p in inner.pending.values_mut().filter(|p| read_job(&p.job)) { p.sent = true; }
+                    let _ = queue_fixture(&mut inner, &session, "extra", json!({"type":"jiangsu-hourly"}));
+                }
+                // Chrome has not observed the latest native dispatch. Older clients may omit both fields.
+                assert!(beat(Some((false, 0))).await.unwrap().0["jobs"].as_array().unwrap().is_empty());
+                assert!(beat(None).await.unwrap().0["jobs"].as_array().unwrap().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn media_owner_survives_gaps_between_images_and_releases_on_collection_end_or_restart() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let session = Uuid::new_v4().to_string();
+            let owner = json!({"kind":"media","mediaKey":"a"});
+            let mut headers = HeaderMap::new();
+            for (key, value) in [("origin", ORIGIN), ("host", ADDRESS), ("x-taizhou-bridge","1")] {
+                headers.insert(key, value.parse().unwrap());
+            }
+            let beat = |bridge: Bridge, busy, active_workspace| heartbeat(State(bridge), headers.clone(), Json(serde_json::from_value(json!({
+                "session":session,"version":crate::readiness::MIN_VERSION,"tabs":[],"busy":busy,"activeWorkspace":active_workspace,"parallelReads":true,"djiWorkspaceOwner":owner,
+            })).unwrap()));
+            let collection = bridge.begin_media_collection(&session, "a".into()).await;
+            let _same = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "same", json!({"type":"flight-dji-image","mediaKey":"a"}));
+            let _other = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "other", json!({"type":"flight-dji-list","mediaKey":"b"}));
+            let _weather = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "weather", json!({"type":"dji-weather"}));
+            let first = beat(bridge.clone(), false, false).await.unwrap().0;
+            assert_eq!(first["jobs"].as_array().unwrap().len(), 1);
+            assert_eq!(first["jobs"][0]["id"], "same");
+            assert!(first["releaseDjiWorkspaceOwner"].is_null());
+            bridge.0.lock().unwrap().pending.remove("same");
+            let idle = beat(bridge.clone(), false, false).await.unwrap().0;
+            assert!(idle["jobs"].as_array().unwrap().is_empty());
+            assert!(idle["releaseDjiWorkspaceOwner"].is_null());
+            drop(collection);
+            let release = beat(bridge.clone(), false, false).await.unwrap().0;
+            assert_eq!(release["releaseDjiWorkspaceOwner"], owner);
+            assert!(release["jobs"].as_array().unwrap().is_empty());
+            let restarted = Bridge::default();
+            assert!(beat(restarted.clone(), true, false).await.unwrap().0["releaseDjiWorkspaceOwner"].is_null());
+            assert!(beat(restarted.clone(), false, true).await.unwrap().0["releaseDjiWorkspaceOwner"].is_null());
+            assert_eq!(beat(restarted, false, false).await.unwrap().0["releaseDjiWorkspaceOwner"], owner);
+        });
+    }
+
+    #[test]
+    fn only_the_browser_can_release_an_unowned_manual_draft() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let session = Uuid::new_v4().to_string();
+            let mut headers = HeaderMap::new();
+            for (key, value) in [("origin", ORIGIN), ("host", ADDRESS), ("x-taizhou-bridge","1")] {
+                headers.insert(key, value.parse().unwrap());
+            }
+            let beat = |owner| heartbeat(State(bridge.clone()), headers.clone(), Json(serde_json::from_value(json!({
+                "session":session,"version":crate::readiness::MIN_VERSION,"tabs":[],"parallelReads":true,"djiWorkspaceOwner":owner,
+            })).unwrap()));
+            let _tasks = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "list", json!({"type":"dji-tasks"}));
+            let _map = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "map", json!({"type":"jiangsu-hourly"}));
+            let _health = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "login", json!({"type":"site-health","djiWorkspace":true}));
+            let response = beat(json!({"kind":"manual"})).await.unwrap().0;
+            let jobs = response["jobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 2);
+            assert!(jobs.iter().any(|j| j["id"] == "login" && j["refreshPage"] == false));
+            assert!(jobs.iter().any(|j| j["id"] == "map"));
+            assert!(response["releaseDjiWorkspaceOwner"].is_null());
+            assert_eq!(response["djiWorkspaceSupported"], true);
+            bridge.0.lock().unwrap().pending.remove("login");
+            assert!(beat(json!({"kind":"manual"})).await.unwrap().0["jobs"].as_array().unwrap().is_empty());
+            assert_eq!(beat(Value::Null).await.unwrap().0["jobs"][0]["id"], "list");
+        });
+    }
+
+    #[test]
+    fn abandoned_workspace_request_is_never_dispatched_later() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let session = "fixture".to_string();
+            bridge.0.lock().unwrap().clients.insert(session.clone(), Client {
+                version: crate::readiness::MIN_VERSION.into(), tabs: vec![], last_seen: Instant::now(), activity: WorkerActivity::default(),
+            });
+            let mut request = Box::pin(bridge.request(session.clone(), -1, json!({"type":"dji-health-open"})));
+            assert!(tokio::time::timeout(Duration::from_millis(5), &mut request).await.is_err());
+            assert!(bridge.health_checks()[0]["remainingSeconds"].is_null());
+            drop(request);
+            assert!(bridge.health_checks().is_empty());
+            assert!(claim_parallel_reads(&mut bridge.0.lock().unwrap(), &session, false).is_empty());
+        });
+    }
+
+    #[test]
+    fn cancel_releases_only_undelivered_work_for_the_same_flight() {
+        let bridge = Bridge::default();
+        let mut outcomes = Vec::new();
+        for (key, job) in [
+            ("prepare",json!({"type":"dji-prepare","eventId":"same"})),
+            ("weather",json!({"type":"dji-weather","preflightEventId":"same"})),
+            ("submit",json!({"type":"dji-submit","eventId":"same"})),
+            ("other",json!({"type":"dji-prepare","eventId":"other"})),
+            ("active",json!({"type":"dji-prepare","eventId":"same"})),
+        ] { outcomes.push(queue_fixture(&mut bridge.0.lock().unwrap(), "s", key, job)); }
+        bridge.0.lock().unwrap().pending.get_mut("active").unwrap().sent = true;
+        bridge.cancel_queued_flight("same");
+        assert_eq!(bridge.0.lock().unwrap().pending.len(), 3);
+        for receipt in &mut outcomes[..2] {
+            assert_eq!(receipt.try_recv().unwrap().unwrap_err(), "用户已取消本次作业");
+        }
+    }
+
+    #[test]
+    fn queued_preparations_only_reserve_the_original_draft_on_delivery() {
+        tauri::async_runtime::block_on(async {
+            use crate::flight::DraftPhase;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("monitoring.sqlite3");
+            let db = crate::monitoring::connect(&path).unwrap();
+            let bridge = Bridge::default();
+            {
+                let mut inner = bridge.0.lock().unwrap();
+                inner.flight_db_path = Some(path);
+                inner.clients.insert("local-fixture".into(), Client {
+                    version: crate::readiness::MIN_VERSION.into(), tabs: vec![], last_seen: Instant::now(), activity: WorkerActivity::default(),
+                });
+            }
+            for (origin, status) in [
+                (DraftPhase::New, "preparing"), (DraftPhase::LegacyEntryUnopened, "preparing"),
+                (DraftPhase::Requested, "preparing"), (DraftPhase::New, "canceled"),
+            ] {
+                let saved = json!({"id":"fixture","status":status,"draftPhase":origin});
+                crate::monitoring::put(&db, "flight_event", &saved.to_string()).unwrap();
+                let worker = bridge.clone();
+                let result = tauri::async_runtime::spawn(async move {
+                    worker.prepare_flight("fixture", "演练", &crate::flight::FlightRoute::default(), false, origin).await
+                });
+                for _ in 0..100 {
+                    if bridge.busy() { break; }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let event = || serde_json::from_str::<Value>(&crate::monitoring::setting(&db, "flight_event").unwrap().unwrap()).unwrap();
+                assert_eq!(event(), saved);
+                let jobs = claim_jobs(&mut bridge.0.lock().unwrap(), "local-fixture", true, false);
+                if status == "canceled" {
+                    assert!(jobs.is_empty());
+                    assert!(result.await.unwrap().is_err());
+                    assert_eq!(event(), saved);
+                } else {
+                    assert_eq!(jobs.len(), 1);
+                    assert_eq!(jobs[0]["resumingPreparation"], origin != DraftPhase::New);
+                    assert_eq!(jobs[0].get("legacyEntryUnopened"), (origin == DraftPhase::LegacyEntryUnopened).then_some(&Value::Bool(true)));
+                    assert_eq!(event()["draftPhase"], "requested");
+                    let pending = bridge.0.lock().unwrap().pending.remove(jobs[0]["id"].as_str().unwrap()).unwrap();
+                    pending.result.send(Ok(json!({"submitted":false}))).unwrap();
+                    assert!(result.await.unwrap().is_ok());
+                }
+            }
+        });
+    }
 
     #[test]
     fn photo_completion_requires_all_chunks_and_exact_padding() {
@@ -1058,10 +1549,27 @@ mod tests {
         assert!(reads.iter().all(|job| read_job(job) && job["expiresAt"].as_i64().unwrap() > chrono::Utc::now().timestamp_millis() + 30_000));
         assert!(!inner.pending["1"].sent, "a second submit must wait");
         assert!(receivers[2].try_recv().is_ok(), "execution timer starts on delivery");
-        assert_eq!(claim_parallel_reads(&mut inner, "a", false).len(), MAX_PARALLEL_READS);
+        assert!(claim_parallel_reads(&mut inner, "a", false).is_empty());
         inner.pending.remove("0");
         let next = claim_parallel_reads(&mut inner, "a", false);
         assert!(next.iter().any(|job| job["type"] == "dji-submit"));
+    }
+
+    #[test]
+    fn automatic_report_read_that_aged_in_the_queue_never_reaches_the_plugin() {
+        let mut inner = Inner::default();
+        let (result, mut receipt) = oneshot::channel();
+        let (started, mut waiter) = oneshot::channel();
+        let old_start = (chrono::Utc::now() - chrono::Duration::days(2)).timestamp_millis();
+        inner.pending.insert("photo".into(), Pending {
+            image_base64: String::new(), session: "a".into(), tab_id: 8, sent: false,
+            queued_at: Instant::now(), dispatched: Some(started), execution_timeout: 100,
+            job: json!({"type":"flight-dji-image","automaticReportStart":old_start}), result,
+        });
+        assert!(claim_jobs(&mut inner, "a", true, false).is_empty());
+        assert!(waiter.try_recv().is_ok());
+        assert!(receipt.try_recv().unwrap().unwrap_err().contains("跨日"));
+        assert!(inner.pending.is_empty());
     }
 
     #[test]
@@ -1179,8 +1687,9 @@ mod tests {
         let url = "http://61.155.4.60:18080/#/home/map";
         bridge.0.lock().unwrap().clients.insert("session".into(), Client {
             version: crate::readiness::MIN_VERSION.into(),
-            last_seen: Instant::now(),
+            last_seen: Instant::now(), activity: WorkerActivity::default(),
             tabs: [1, 2].into_iter().map(|id| BrowserTab {
+                purpose: None,
                 id, title: "fixture".into(), url: url.into(), status: "complete".into(),
             }).collect(),
         });
@@ -1255,7 +1764,7 @@ mod tests {
             Client {
                 version: crate::readiness::MIN_VERSION.into(),
                 tabs: vec![],
-                last_seen: Instant::now() - TTL,
+                last_seen: Instant::now() - TTL, activity: WorkerActivity::default(),
             },
         );
         prune(&mut inner);
@@ -1268,7 +1777,7 @@ mod tests {
             let session = Uuid::new_v4().to_string();
             bridge.0.lock().unwrap().clients.insert(session.clone(), Client {
                 version: crate::readiness::MIN_VERSION.into(),
-                tabs: vec![], last_seen: Instant::now(),
+                tabs: vec![], last_seen: Instant::now(), activity: WorkerActivity::default(),
             });
             for (tab, job) in [
                 (-1, json!({"type":"open-business-site","url":"https://example.test"})),
@@ -1302,7 +1811,7 @@ mod tests {
                 Client {
                     version: crate::readiness::MIN_VERSION.into(),
                     tabs: vec![],
-                    last_seen: Instant::now(),
+                    last_seen: Instant::now(), activity: WorkerActivity::default(),
                 },
             );
             for kind in [
@@ -1351,7 +1860,7 @@ mod tests {
             bridge.0.lock().unwrap().clients.insert(session.clone(), Client {
                 version: crate::readiness::MIN_VERSION.into(),
                 tabs: vec![],
-                last_seen: Instant::now(),
+                last_seen: Instant::now(), activity: WorkerActivity::default(),
             });
             for job in [
                 json!({"type":"dji-tasks", "cursor":null, "includeHistory":true}),
@@ -1403,10 +1912,11 @@ mod tests {
             let input = |version: &str| Heartbeat {
                 busy: false,
                 single_job: false,
-                parallel_reports: false, parallel_reads: false,
+                parallel_reports: false, parallel_reads: false, workspace_owner: None, activity: WorkerActivity::default(),
                 session: session.clone(),
                 version: version.into(),
                 tabs: vec![BrowserTab {
+                    purpose: None,
                     id: 1,
                     title: "fixture".into(),
                     url: "https://fh.dji.com/".into(),
@@ -1473,11 +1983,12 @@ mod tests {
             let input = || Heartbeat {
                 busy: false,
                 single_job: false,
-                parallel_reports: false, parallel_reads: false,
+                parallel_reports: false, parallel_reads: false, workspace_owner: None, activity: WorkerActivity::default(),
                 session: session.clone(),
                 version: crate::readiness::MIN_VERSION.into(),
                 tabs: ["http://61.155.4.60:18080/", "https://fh.dji.com/", "https://aai.airins.cn/sniff"]
                     .iter().enumerate().map(|(id, url)| BrowserTab {
+                        purpose: None,
                         id: id as i64, title: "fixture".into(), url: (*url).into(), status: "complete".into(),
                     }).collect(),
             };
@@ -1538,10 +2049,11 @@ mod tests {
                 Json(Heartbeat {
                     busy: false,
                     single_job: false,
-                    parallel_reports: false, parallel_reads: false,
+                    parallel_reports: false, parallel_reads: false, workspace_owner: None, activity: WorkerActivity::default(),
                     session: session.clone(),
                     version: crate::readiness::MIN_VERSION.into(),
                     tabs: vec![BrowserTab {
+                        purpose: None,
                         id: 1,
                         title: "page".into(),
                         url: "https://fh.dji.com/".into(),
@@ -1593,7 +2105,7 @@ mod tests {
                 Json(Heartbeat {
                     busy: false,
                     single_job: false,
-                    parallel_reports: false, parallel_reads: false,
+                    parallel_reports: false, parallel_reads: false, workspace_owner: None, activity: WorkerActivity::default(),
                     session: session.clone(),
                     version: crate::readiness::MIN_VERSION.into(),
                     tabs: vec![],
@@ -1608,7 +2120,7 @@ mod tests {
                 Json(Heartbeat {
                     busy: false,
                     single_job: false,
-                    parallel_reports: false, parallel_reads: false,
+                    parallel_reports: false, parallel_reads: false, workspace_owner: None, activity: WorkerActivity::default(),
                     session: session.clone(),
                     version: crate::readiness::MIN_VERSION.into(),
                     tabs: vec![],

@@ -118,6 +118,7 @@ fn receipt(db: &Connection, event: &Event, at: Option<i64>) -> Result<(), String
     let state = match event.status.as_str() {
         "countdown" if event.manual_confirmation == Some(true) => "等待填写计划",
         "countdown" => "等待调度（倒计时）",
+        "preparing" if event.retry_at.is_some() => "等待司空页面，稍后自动继续",
         "preparing" => "正在填写计划",
         "review_pending" => "计划状态待核查",
         "ready" if preview => "计划填写完成",

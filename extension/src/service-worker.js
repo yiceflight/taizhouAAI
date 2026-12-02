@@ -1,11 +1,12 @@
 import { reloadForRead } from './page-load.js';
+import { createDjiTabPurposes } from './tab-purposes.js';
 import { createManagedChrome } from './managed-tabs.js';
 const chrome = createManagedChrome(globalThis.chrome);
 import { readOnlyJob, createReadScheduler } from './read-scheduler.js';
 import { collectDjiWeather, openDjiWeather, WEATHER_READ_TIMEOUT_MS, WEATHER_URL } from './dji-weather.js';
 import { mayRefreshBusinessPage, checkSiteHealth, captureHealth, openAirinsForHealth, openDjiForHealth, prioritizeHealthJobs } from './site-health.js';
 import { readDjiTasks } from './dji-tasks.js';
-import { createTaskTabManager, waitForTaskList } from './task-tab.js';
+import { createDjiWorkspace } from './dji-workspace.js';
 import { readDjiRoutes } from './dji-routes.js';
 import { airinsReport, djiReport } from './flight-report.js';
 import { captureAirinsChart } from './airins-chart.js';
@@ -13,12 +14,14 @@ import { airinsHistoryRouteMatches, captureAirinsMap, sendAirinsMap } from './ai
 import { djiPhotoPresentation, captureDjiPresentation } from './dji-photo-presentation.js';
 import { SITE_PATTERNS, allowedUrl, evaluationValue, pageSnapshot } from "./bridge-core.js";
 import { queryJiangsuHourly, normalizeHourly, prepareJiangsuForHealth, findJiangsuApi, enterJiangsuAnalysis } from "./jiangsu.js";
-import { PLAN_URL, PLAN_RECIPE, validatePlanJob, validateSubmitJob, fillFlightPlan, readFlightStatus, readFlightSubmissionIssue, stepError } from "./flight-plan.js";
+import { PLAN_URL, PLAN_RECIPE, validatePlanJob, validateSubmitJob, findPlanEntry, findPlanForm, planDraftGuard, eventFlightTab, retirePlanDraft, draftDisposition, matchesLegacyDraft, openPlanForm, fillFlightPlan, readFlightStatus, readFlightSubmissionIssue, stepError } from "./flight-plan.js";
 import { ENDPOINT } from "./bridge-config.js";
 import { REALTIME_URL, selectAirinsPm25 } from './airins-realtime.js';
 import { createDebuggerSession } from './debugger-session.js';
 import { evaluateBackgroundRead } from './background-read.js';
 import { createTabJanitor, SWEEP_ALARM, SWEEP_MINUTES } from './tab-janitor.js';
+const djiWorkspace = createDjiWorkspace(chrome);
+const djiTabPurposes = createDjiTabPurposes(chrome.storage);
 const sessionReady = (async () => {
   const saved = await chrome.storage.local.get("bridgeSession");
   if (saved.bridgeSession) return saved.bridgeSession;
@@ -30,26 +33,25 @@ let polling = false;
 let rerunRequested = false;
 let keepingAlive = false;
 let keepAliveSupported = false;
+let workspaceSchedulingSupported = false;
 let capturing = false;
 let activeReportCaptures = 0;
 // Pages that live only for one job and are closed by that job.
 const transientTabs = new Set();
 let lastClientContact = 0;
 const tabJanitor = createTabJanitor(chrome, {
-  busy: () => capturing,
+  workspace: djiWorkspace,
+  busy: () => capturing || readScheduler.active(),
   connected: () => Date.now() - lastClientContact < 90000,
   transient: () => [...transientTabs],
   exists: id => globalThis.chrome.tabs.get(id).then(() => true, () => false),
 });
 const readScheduler = createReadScheduler(executeJob, () => void heartbeat());
-const taskTabFor = createTaskTabManager(chrome, { refresh: tab => reloadForRead(chrome, tab) });
-const monitorTabFor = createTaskTabManager(chrome, { key: 'flight-monitor-tab', refresh: tab => reloadForRead(chrome, tab) });
-const reportTabs = new Map();
-const reportTabInflight = new Map();
-const REPORT_MEDIA_ROOT = 'https://fh.dji.com/organization/b9fb201d-b230-433d-a1d5-e47736ca06f0/project/c7ea6bbc-110d-4dc9-ac75-4653ebbbca49#/media?page=1&size=50';
-const REPORT_TAB_PREFIX = 'flight-report-tab:';
-const REPORT_TAB_TTL_MS = 2 * 60 * 60 * 1000;
-
+async function taskTabFor(role = 'tasks') {
+  const tab = await djiWorkspace.acquire({ role, url: PLAN_URL, fresh: true });
+  return djiWorkspace.waitReady(tab.id, PLAN_URL);
+}
+const REPORT_MEDIA_ROOT = PLAN_URL.replace('#/plan', '#/media?page=1&size=50');
 const reportKey = job => typeof job?.mediaKey === 'string' && /^[\w:.-]{1,240}$/.test(job.mediaKey) ? job.mediaKey : null;
 async function waitTab(tabId, timeout = 20000) {
   const deadline = Date.now() + timeout;
@@ -64,58 +66,17 @@ async function waitTab(tabId, timeout = 20000) {
 async function reportTabFor(job) {
   const key = reportKey(job);
   if (!key) throw new Error('巡飞报告媒体任务缺少有效任务标识');
-  const inflight = reportTabInflight.get(key);
-  if (inflight) return inflight;
-  const task = (async () => {
-  const savedKey = REPORT_TAB_PREFIX + key;
-  const stored = (await chrome.storage.local.get(savedKey))[savedKey];
-  const existing = reportTabs.get(key) || (Number.isInteger(stored) ? stored : stored?.tabId);
-  if (Number.isInteger(existing)) {
-    const tab = await chrome.tabs.get(existing).catch(() => null);
-    if (tab?.url?.startsWith('https://fh.dji.com/') && tab.url.includes('#/media')) {
-      // A discarded or wedged media page never reaches "complete". Replace it
-      // below instead of failing every retry on the same dead page.
-      const loaded = await waitTab(tab.id).then(() => true, () => false);
-      if (loaded) {
-        if (job.type === 'flight-dji-list') {
-          if (tab.url.split('#')[0] !== REPORT_MEDIA_ROOT.split('#')[0]) throw new Error('报告媒体页已离开泰州项目，请重新打开');
-          await reloadForRead(chrome, tab);
-        }
-        reportTabs.set(key, existing);
-        await chrome.storage.local.set({ [savedKey]: { tabId: existing, lastUsedAt: Date.now() } });
-        return { key, tab };
-      }
+  if (job.type === 'flight-dji-image') {
+    const state = await djiWorkspace.inspect();
+    const tab = state?.tab;
+    if (state?.role !== 'media' || state.key !== key || !tab || tab.pendingUrl ||
+        tab.status !== 'complete' || !tab.url.startsWith(REPORT_MEDIA_ROOT.split('#')[0] + '#/media')) {
+      throw new Error('报告媒体目录已变化，请重新匹配本次航次');
     }
-    // The persisted id belongs to a report tab that was navigated away from
-    // the media page. It is still ours, so remove it instead of accumulating
-    // another hidden renderer on every retry.
-    await chrome.tabs.remove(existing).catch(() => {});
+    return { key, tab };
   }
-  reportTabs.delete(key);
-  await chrome.storage.local.remove(savedKey);
-  const tab = await chrome.tabs.create({ url: REPORT_MEDIA_ROOT, active: false });
-  try {
-    await waitTab(tab.id);
-  } catch (error) {
-    await chrome.tabs.remove(tab.id).catch(() => {});
-    throw error;
-  }
-  reportTabs.set(key, tab.id);
-  await chrome.storage.local.set({ [savedKey]: { tabId: tab.id, lastUsedAt: Date.now() } });
-  return { key, tab };
-  })();
-  reportTabInflight.set(key, task);
-  try { return await task; }
-  finally { if (reportTabInflight.get(key) === task) reportTabInflight.delete(key); }
-}
-async function closeReportTab(key, tabId) {
-  if (!key) return;
-  const current = reportTabs.get(key);
-  if (Number.isInteger(tabId) && (current == null || current === tabId)) {
-    await chrome.tabs.remove(tabId).catch(() => {});
-  }
-  if (current === tabId || current == null) reportTabs.delete(key);
-  await chrome.storage.local.remove(REPORT_TAB_PREFIX + key);
+  const tab = await djiWorkspace.acquire({ role: 'media', key, url: REPORT_MEDIA_ROOT, resetUrl: true, fresh: true });
+  return { key, tab: await djiWorkspace.waitReady(tab.id, REPORT_MEDIA_ROOT) };
 }
 const debuggerSession = createDebuggerSession(chrome.debugger, allowedUrl);
 
@@ -141,32 +102,18 @@ async function enterJiangsuBusiness(tabId) {
 async function closeCachedReportTab(job) {
   const key = reportKey(job);
   if (!key) throw new Error('巡飞报告媒体任务缺少有效任务标识');
-  const stored = (await chrome.storage.local.get(REPORT_TAB_PREFIX + key))[REPORT_TAB_PREFIX + key];
-  const saved = reportTabs.get(key) || (Number.isInteger(stored) ? stored : stored?.tabId);
-  const tab = Number.isInteger(saved) ? await chrome.tabs.get(saved).catch(() => null) : null;
-  await closeReportTab(key, tab?.url?.startsWith('https://fh.dji.com/') && tab.url.includes('#/media') ? saved : undefined);
-  return { closed: true };
-}
-
-async function cleanupExpiredReportTabs() {
-  const all = await chrome.storage.local.get(null).catch(() => ({}));
-  const now = Date.now();
-  for (const [key, value] of Object.entries(all)) {
-    if (!key.startsWith(REPORT_TAB_PREFIX) || !value) continue;
-    // Integer records are from the pre-TTL implementation. They have no
-    // reliable age, so treat them as orphan candidates during the next worker
-    // start; an in-flight report can safely be requeued with a fresh tab.
-    const legacy = Number.isInteger(value);
-    const tabId = legacy ? value : value?.tabId;
-    if (!Number.isInteger(tabId)) continue;
-    if (!legacy && (!Number.isFinite(value.lastUsedAt) || now - value.lastUsedAt <= REPORT_TAB_TTL_MS)) continue;
-    await chrome.tabs.remove(tabId).catch(() => {});
-    await chrome.storage.local.remove(key).catch(() => {});
-    for (const [mediaKey, current] of reportTabs) if (current === tabId) reportTabs.delete(mediaKey);
-  }
+  return { released: await djiWorkspace.release('media', key) };
 }
 
 async function capture(tabId, job) {
+  if (job?.djiWorkspace && job.type === 'site-health') {
+    return openDjiForHealth(chrome, djiWorkspace, captureOnce, { progress: job.healthProgress, deadline: job.expiresAt });
+  }
+  if (job?.djiWorkspace && job.type === 'capture') {
+    const state = await djiWorkspace.inspect();
+    if (!state?.tab || state.tab.id !== tabId) throw new Error('请选择当前司空工作页后再采集');
+    if (state.role === 'flight' || state.role === 'media') throw new Error('司空工作页正被占用，请稍后采集');
+  }
   if (job?.type === 'flight-dji-list' && job.closeOnly === true) return closeCachedReportTab(job);
   if (job?.type === 'site-health') return captureHealth(chrome, captureOnce, tabId, {progress:job.healthProgress, deadline:job.expiresAt, refreshFirst: job.refreshPage !== false, reloadPage: tab => reloadForRead(chrome, tab), canReload: () => !capturing});
   return captureOnce(tabId, job);
@@ -178,8 +125,14 @@ async function captureOnce(tabId, job) {
   if (!parallelReport && !independentRead) capturing = true;
   if (parallelReport) activeReportCaptures += 1;
   let targetTabId = tabId;
-  let mediaKey = null;
-  let completed = false;
+  const mediaKey = parallelReport ? reportKey(job) : null;
+  const inWorkspace = parallelReport || job?.djiWorkspace || job?.type === 'dji-weather';
+  const readTarget = async () => {
+    const tab = inWorkspace ? await chrome.tabs.getInGroup(targetTabId) : await chrome.tabs.get(targetTabId);
+    if (!tab) throw new Error('工作页已关闭或移出托管分组，请重新读取');
+    return tab;
+  };
+  let retainMedia = false;
   let previousTab = null;
   let attached = false;
   let airChartTab = null;
@@ -200,15 +153,14 @@ async function captureOnce(tabId, job) {
     if (parallelReport) {
       const owned = await reportTabFor(job);
       targetTabId = owned.tab.id;
-      mediaKey = owned.key;
     }
-    const tab = await chrome.tabs.get(targetTabId);
+    const tab = await readTarget();
     if (!allowedUrl(tab.url)) throw new Error("仅支持三个已授权业务网站");
     if (tab.status !== "complete") throw new Error("页面尚未加载完成");
-    if (job?.type === 'capture' && await mayRefreshBusinessPage(chrome, tab)) {
+    if (job?.type === 'capture' && !inWorkspace && await mayRefreshBusinessPage(chrome, tab)) {
       await reloadForRead(chrome, tab);
       await new Promise(resolve => setTimeout(resolve, 1500));
-      const current = await chrome.tabs.get(targetTabId);
+      const current = await readTarget();
       if (current.url !== tab.url || current.pendingUrl || current.status !== 'complete') throw new Error('读取期间页面已切换，请重试');
     }
     if (job?.type === 'jiangsu-hourly' && job.refreshPage !== false) {
@@ -226,7 +178,7 @@ async function captureOnce(tabId, job) {
     const data = photoObjectId && !response.exceptionDetails
       ? await callPhoto(function () { const {blob, ...metadata} = this; return metadata; })
       : evaluationValue(response);
-    const current = await chrome.tabs.get(targetTabId);
+    const current = await readTarget();
     // The owned HistoryCloud tab drops its mission query once the route mounts.
     const samePage = airChartTab
       ? [tab.url, data.url, current.url].every(url => airinsHistoryRouteMatches(url, job.missionId))
@@ -249,7 +201,7 @@ async function captureOnce(tabId, job) {
         } finally {
           if (previousTab && previousTab.id !== targetTabId) await tabsCall(chrome.tabs.update(previousTab.id, {active:true}));
         }
-        if (!airinsHistoryRouteMatches((await chrome.tabs.get(targetTabId)).url, job.missionId)) throw new Error('可飞截图期间页面发生跳转');
+        if (!airinsHistoryRouteMatches((await readTarget()).url, job.missionId)) throw new Error('可飞截图期间页面发生跳转');
       }
       if (photoJob) {
         if (!data.capturePlan) throw new Error('未核对照片标注，未保存不完整图片');
@@ -268,11 +220,10 @@ async function captureOnce(tabId, job) {
           }, [offset, chunkSize]);
           await post('photo-chunk', {id: job.id, offset: offset / 3 * 4, chunk});
         }
-        if ((await chrome.tabs.get(targetTabId)).url !== data.url) throw new Error('照片合成期间页面发生跳转，请重试');
+        if ((await readTarget()).url !== data.url) throw new Error('照片合成期间页面发生跳转，请重试');
       }
       if (new TextEncoder().encode(JSON.stringify(data)).length > 66000000) throw new Error('巡飞资料超过单次传输限制');
-      completed = true;
-      if (job.type === 'flight-dji-list' && (!Array.isArray(data.files) || data.files.length === 0)) await closeReportTab(mediaKey, targetTabId);
+      retainMedia = job.type === 'flight-dji-list' ? Array.isArray(data.files) && data.files.length > 0 : !job.closeAfter;
       return data;
     }
     if (job?.type === "jiangsu-hourly") return normalizeHourly(data);
@@ -280,16 +231,17 @@ async function captureOnce(tabId, job) {
     return data;
   } finally {
     if (photoObjectId) await chrome.debugger.sendCommand({tabId: targetTabId}, 'Runtime.releaseObject', {objectId: photoObjectId}).catch(() => {});
-    try { await debuggerSession.release(targetTabId, attached); }
-    finally {
+    try {
+      await debuggerSession.release(targetTabId, attached);
+    } finally {
       if (airChartTab) {
         await chrome.tabs.remove(airChartTab.id).catch(() => {});
         transientTabs.delete(airChartTab.id);
       }
+      if (!parallelReport && !independentRead) capturing = false;
+      if (parallelReport) activeReportCaptures = Math.max(0, activeReportCaptures - 1);
+      if (mediaKey && !retainMedia) await djiWorkspace.release('media', mediaKey);
     }
-    if (parallelReport && (!completed || job.closeAfter)) await closeReportTab(mediaKey, targetTabId);
-    if (!parallelReport && !independentRead) capturing = false;
-    if (parallelReport) activeReportCaptures = Math.max(0, activeReportCaptures - 1);
   }
 }
 async function prepareFlight(job) {
@@ -298,26 +250,100 @@ async function prepareFlight(job) {
   capturing = true;
   let tabId;
   let attached = false;
+  let reviewStarted = false;
   let prepared = false;
+  const key = `flight-${job.eventId}`;
+  const entryKey = `flight-entry-${job.eventId}`;
+  const reviewKey = `flight-review-${job.eventId}`;
+  const claim = `flight-submit-${job.eventId}`;
+  let entry;
+  const receipt = { eventId: job.eventId, name: job.name, submitted: false };
+  const waiting = { ...receipt, status: 'waiting_for_entry', waitingForEntry: true };
+  const review = async (detail, foreign = false) => {
+    await chrome.storage.local.set({ [entryKey]: { tabId, phase: 'review', detail,
+      legacy: entry?.legacy === true || (!entry && Number.isInteger(tabId)) } });
+    if (foreign) await djiWorkspace.protectManual('flight', job.eventId, tabId);
+    else await djiWorkspace.release('flight', job.eventId).catch(() => false);
+    return { ...receipt, status: 'review_required', detail };
+  };
+  const checkJob = saved => {
+    if (saved[claim]) throw new Error('此任务已经尝试提交，请到司空核查，禁止重复填写');
+    if (saved[entryKey]?.phase === 'released') throw new Error('原任务已结束，已停止填写');
+    if (saved[reviewKey]?.canceled) throw new Error('用户已取消本次作业');
+    if (Number.isFinite(job.expiresAt) && Date.now() >= job.expiresAt - 2000) throw new Error('司空预填请求已过期，已停止填写');
+  };
   try {
-    const key = `flight-${job.eventId}`;
-    const saved = (await chrome.storage.local.get(key))[key];
-    let tab = saved && await chrome.tabs.get(saved).catch(() => null);
-    if (tab && ![PLAN_URL, `${PLAN_URL}/create-plan`].includes(tab.url)) throw new Error("原计划页面已跳转，请关闭该标签页后重试");
-    if (!tab) {
-      tab = await chrome.tabs.create({ url: PLAN_URL, active: true });
-      await chrome.storage.local.set({ [key]: tab.id });
-    } else await chrome.tabs.update(tab.id, { active: true });
-    tabId = tab.id;
-    const deadline = Date.now() + 20000;
-    while (tab.status !== "complete" && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 200));
-      tab = await chrome.tabs.get(tabId);
+    const saved = await chrome.storage.local.get([key, entryKey, reviewKey, claim]);
+    entry = saved[entryKey];
+    tabId = saved[key];
+    if (entry?.phase === 'released') return { ...receipt, status: 'review_required', detail: entry.detail };
+    checkJob(saved);
+    if (entry?.phase === 'review') return { ...receipt, status: 'review_required', detail: entry.detail };
+    let original = await eventFlightTab(djiWorkspace, job.eventId, tabId);
+    if (!original && !entry && job.legacyEntryUnopened && Number.isInteger(tabId)) {
+      const lease = await djiWorkspace.inspect();
+      if (lease?.tab?.id === tabId && lease.tab.url === PLAN_URL && !['flight', 'media'].includes(lease.role)) original = lease.tab;
     }
-    if (tab.status !== "complete") throw new Error("司空页面加载超时，请检查 Chrome");
-    if (![PLAN_URL, `${PLAN_URL}/create-plan`].includes(tab.url)) throw new Error("请先登录司空，再重试填写");
+    if (entry && (!original || entry.tabId !== tabId)) return await review('原事件页面已关闭或移出托管分组');
+    if (!entry && (Number.isInteger(tabId) || job.resumingPreparation) && !job.legacyEntryUnopened)
+      return await review('无法确认原事件是否已打开草稿');
+    if (Number.isInteger(tabId) && !original) return await review('原事件页面已关闭或移出托管分组');
+    const tab = await djiWorkspace.acquire({ role: 'flight', key: job.eventId, url: PLAN_URL, active: true });
+    if (original && tab.id !== original.id) return await review('原事件页面已变化');
+    tabId = tab.id;
+    if (!entry) {
+      entry = { tabId, phase: 'waiting' };
+      await chrome.storage.local.set({ [key]: tabId, [entryKey]: entry });
+    }
+    const target = tab.pendingUrl || tab.url;
+    const draftUrl = PLAN_URL + '/create-plan';
+    const allowed = [PLAN_URL, draftUrl];
+    if (target && target !== 'about:blank' && !allowed.includes(target)) {
+      const transition = await djiWorkspace.inspect();
+      if (entry.phase === 'waiting' && transition?.role === 'flight' && transition.key === job.eventId &&
+          transition.loading && transition.fromUrl === target) return waiting;
+      return await review('原计划页面已跳转，请确认司空登录和项目');
+    }
+    if (entry.phase === 'waiting' && target === draftUrl) return await review('原事件尚未点击新建，页面已打开其他草稿', true);
+    if (tab.discarded && entry.phase === 'entered') return await review('原草稿页面已被浏览器回收');
+    if (tab.discarded && allowed.includes(target)) await chrome.tabs.getInGroup(tabId, true);
+    if (tab.discarded || tab.status !== 'complete' || tab.pendingUrl || !allowed.includes(tab.url)) {
+      return entry.phase === 'waiting' ? waiting : { ...receipt, status: 'waiting_for_form', detail: '等待原计划草稿加载' };
+    }
+    const mayEnter = entry.phase === 'waiting';
+    if (mayEnter) await djiWorkspace.waitReady(tabId, PLAN_URL);
     attached = await debuggerSession.acquire(tabId);
-    const reviewKey = `flight-review-${job.eventId}`;
+    if (mayEnter) {
+      const probe = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+        expression: `Boolean((${findPlanEntry.toString()})(${JSON.stringify(PLAN_URL)}))`, returnByValue: true,
+      });
+      if (evaluationValue(probe) !== true) return waiting;
+    }
+    checkJob(await chrome.storage.local.get([entryKey, reviewKey, claim]));
+    if (!await eventFlightTab(djiWorkspace, job.eventId, tabId) || !await chrome.tabs.getInGroup(tabId, mayEnter)) return await review('原事件页面已移出托管分组');
+    const expiresAt = Number.isFinite(job.expiresAt) ? job.expiresAt - 2000 : null;
+    // A lost CDP receipt or worker restart cannot grant another entry click.
+    if (mayEnter) {
+      entry = { tabId, phase: 'entered' };
+      await chrome.storage.local.set({ [entryKey]: entry });
+    }
+    const form = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+      expression: `(${openPlanForm.toString()})(${JSON.stringify(PLAN_URL)}, ${JSON.stringify(job.name)}, ${JSON.stringify(expiresAt)}, (${findPlanEntry.toString()}), (${findPlanForm.toString()}), ${JSON.stringify(job.eventId)}, ${mayEnter}, (${planDraftGuard.toString()}))`,
+      awaitPromise: true, returnByValue: true,
+    });
+    const opened = evaluationValue(form);
+    if (opened === false && mayEnter) {
+      entry = { tabId, phase: 'waiting' };
+      await chrome.storage.local.set({ [entryKey]: entry });
+      return waiting;
+    }
+    if (opened !== true) return await review('未能核对新建入口的点击回执');
+    checkJob(await chrome.storage.local.get([entryKey, reviewKey, claim]));
+    if (!await eventFlightTab(djiWorkspace, job.eventId, tabId) || !await chrome.tabs.getInGroup(tabId, true)) return await review('原事件页面已移出托管分组');
+    if (!entry.sawForm) {
+      entry = { ...entry, sawForm: true };
+      await chrome.storage.local.set({ [entryKey]: entry });
+    }
     const fields = [
       ['计划名称', job.name], ['任务类型', '普通任务', '普通任务'],
       ['执行航线', `${job.route} / 平台副本`],
@@ -331,18 +357,20 @@ async function prepareFlight(job) {
     ].map(([label, value, check]) => ({ label, value, check: check || label }));
     if (job.autoSubmit) {
       await chrome.storage.local.set({ [reviewKey]: { tabId, startedAt: null, canceled: false } });
+      reviewStarted = true;
       // The overlay is informational. Existing plan tabs can still contain an
       // older content script after a Chrome extension update; that must never
       // turn an automatic flight into a manual intervention.
       await chrome.tabs.sendMessage(tabId, { type: 'flight.review.start', eventId: job.eventId, name: job.name, autoSubmit: true, fields }).catch(() => {});
     }
     const response = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-      expression: `(${fillFlightPlan.toString()})(${JSON.stringify({...PLAN_RECIPE, route: job.route, routeId: job.routeId, folderPath: job.folderPath})}, ${JSON.stringify(job.name)}, ${JSON.stringify(PLAN_URL)})`,
+      expression: `(${fillFlightPlan.toString()})(${JSON.stringify({...PLAN_RECIPE, route: job.route, routeId: job.routeId, folderPath: job.folderPath})}, ${JSON.stringify(job.name)}, ${JSON.stringify(PLAN_URL)}, false, undefined, {findPlanForm:(${findPlanForm.toString()}),getGuard:(${planDraftGuard.toString()}),eventId:${JSON.stringify(job.eventId)},expiresAt:${JSON.stringify(expiresAt)}})`,
       awaitPromise: true, returnByValue: true,
     });
     const result = evaluationValue(response);
-    const current = await chrome.tabs.get(tabId);
-    if (result.status !== "ready" || result.submitted !== false || result.name !== job.name || current.url !== result.url) throw new Error("司空填写回执不匹配，请检查页面");
+    checkJob(await chrome.storage.local.get([entryKey, reviewKey, claim]));
+    const current = await eventFlightTab(djiWorkspace, job.eventId, tabId);
+    if (result.status !== "ready" || result.submitted !== false || result.name !== job.name || current?.url !== result.url) throw new Error("司空填写回执不匹配，请检查页面");
     if (job.autoSubmit) {
       const review = (await chrome.storage.local.get([reviewKey]))[reviewKey];
       if (review?.canceled) throw new Error('用户已取消本次作业');
@@ -351,9 +379,24 @@ async function prepareFlight(job) {
       await chrome.tabs.sendMessage(tabId, { type: 'flight.review.verified', eventId: job.eventId, verified: result.verified }).catch(() => {});
     }
     prepared = true;
-    return result;
+    return { ...result, eventId: job.eventId };
+  } catch (error) {
+    const detail = String(error?.message || error);
+    if (entry?.phase !== 'entered' || /禁止重复填写|用户已取消本次作业|原任务已结束/.test(detail)) throw error;
+    if (/超时|请求已过期|尚未就绪|尚未加载|暂不可用|Debugger is not attached|Another debugger/i.test(detail))
+      return { ...receipt, status: 'waiting_for_form', detail };
+    let foreign = false;
+    if (attached && ['原计划草稿归属已变化', '页面存在其他计划草稿，未覆盖'].includes(detail)) {
+      const result = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+        expression: `(${draftDisposition.toString()})(${JSON.stringify(PLAN_URL)},${JSON.stringify(job.eventId)},${JSON.stringify(job.name)})`,
+        returnByValue: true,
+      }).catch(() => null);
+      foreign = result?.result?.value === 'foreign';
+    }
+    return await review(detail, foreign);
   } finally {
-    if (!prepared && tabId && job.autoSubmit) await chrome.tabs.sendMessage(tabId, { type: 'flight.review.close', eventId: job.eventId }).catch(() => {});
+    if (!prepared && tabId && reviewStarted && await chrome.tabs.getInGroup(tabId).catch(() => null))
+      await chrome.tabs.sendMessage(tabId, { type: 'flight.review.close', eventId: job.eventId }).catch(() => {});
     await debuggerSession.release(tabId, attached);
     capturing = false;
   }
@@ -379,22 +422,25 @@ async function submitFlight(job) {
   try {
     const key = `flight-${job.eventId}`;
     const claim = `flight-submit-${job.eventId}`;
-    const saved = await chrome.storage.local.get([key, claim]);
-    if (saved[claim]) throw new Error('此任务已经尝试提交，请到司空核查，禁止重复提交');
-    const tab = Number.isInteger(saved[key]) ? await chrome.tabs.get(saved[key]).catch(() => null) : null;
-    if (!tab || tab.url !== `${PLAN_URL}/create-plan`) throw new Error('原计划草稿不可用，未提交');
-    tabId = tab.id;
-    await chrome.tabs.update(tabId, { active: true });
-    attached = await debuggerSession.acquire(tabId);
+    const entryKey = `flight-entry-${job.eventId}`;
     const reviewKey = `flight-review-${job.eventId}`;
-    const review = (await chrome.storage.local.get([reviewKey]))[reviewKey];
+    const saved = await chrome.storage.local.get([key, claim, entryKey, reviewKey]);
+    if (saved[claim]) throw new Error('此任务已经尝试提交，请到司空核查，禁止重复提交');
+    const review = saved[reviewKey];
     if (review?.canceled) throw new Error('用户已取消本次作业');
+    const tab = await eventFlightTab(djiWorkspace, job.eventId, saved[key]);
+    if (!tab || tab.pendingUrl || tab.url !== `${PLAN_URL}/create-plan` || saved[entryKey]?.phase !== 'entered'
+        || saved[entryKey].tabId !== tab.id) throw new Error('原计划草稿不可用，请核查原任务');
+    tabId = tab.id;
     if (review?.startedAt) {
       const remaining = Math.max(0, 30000 - (Date.now() - review.startedAt));
       if (remaining) await new Promise(resolve => setTimeout(resolve, remaining));
       const afterWait = (await chrome.storage.local.get([reviewKey]))[reviewKey];
       if (afterWait?.canceled) throw new Error('用户已取消本次作业');
     }
+    const original = await eventFlightTab(djiWorkspace, job.eventId, tabId);
+    if (original?.url !== tab.url || original.pendingUrl) throw new Error('原计划草稿不可用，请核查原任务');
+    attached = await debuggerSession.acquire(tabId);
     // Automatic submission is governed by the native scheduler and the
     // verified form receipt. The content-script overlay may be absent on a
     // pre-update tab and is deliberately not a submission gate.
@@ -406,7 +452,7 @@ async function submitFlight(job) {
     let response;
     try {
       response = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
-        expression: `(${fillFlightPlan.toString()})(${JSON.stringify({...PLAN_RECIPE, route: job.route, routeId: job.routeId, folderPath: job.folderPath})}, ${JSON.stringify(job.name)}, ${JSON.stringify(PLAN_URL)}, true, (${readFlightSubmissionIssue.toString()}), {stepError:(${stepErrorForSubmission.toString()})})`,
+        expression: `(${fillFlightPlan.toString()})(${JSON.stringify({...PLAN_RECIPE, route: job.route, routeId: job.routeId, folderPath: job.folderPath})}, ${JSON.stringify(job.name)}, ${JSON.stringify(PLAN_URL)}, true, (${readFlightSubmissionIssue.toString()}), {stepError:(${stepErrorForSubmission.toString()}),findPlanForm:(${findPlanForm.toString()}),getGuard:(${planDraftGuard.toString()}),eventId:${JSON.stringify(job.eventId)}})`,
         awaitPromise: true, returnByValue: true,
       });
     } catch (error) {
@@ -418,9 +464,11 @@ async function submitFlight(job) {
     try { result = evaluationValue(response); }
     catch (error) { throw submissionOutcome(error, true); }
     if (result.status !== 'submitted' || result.submitted !== true || result.name !== job.name || result.url !== PLAN_URL) throw new Error('起飞提交回执不匹配');
+    await djiWorkspace.release('flight', job.eventId).catch(() => false);
     return result;
   } finally {
-    if (tabId && chrome.tabs.sendMessage) await chrome.tabs.sendMessage(tabId, { type: 'flight.review.close', eventId: job.eventId }).catch(() => {});
+    if (tabId && chrome.tabs.sendMessage && await chrome.tabs.getInGroup(tabId).catch(() => null))
+      await chrome.tabs.sendMessage(tabId, { type: 'flight.review.close', eventId: job.eventId }).catch(() => {});
     await debuggerSession.release(tabId, attached);
     capturing = false;
   }
@@ -428,12 +476,85 @@ async function submitFlight(job) {
 async function openPreparedFlight(job) {
   if (!/^[a-f0-9-]{36}$/.test(job.eventId || '') || job.submit !== false) throw new Error('巡查任务编号无效');
   const key = `flight-${job.eventId}`;
-  const saved = (await chrome.storage.local.get(key))[key];
-  const tab = Number.isInteger(saved) ? await chrome.tabs.get(saved).catch(() => null) : null;
-  if (!tab || ![PLAN_URL, `${PLAN_URL}/create-plan`].includes(tab.url)) throw new Error('原计划草稿页面已关闭或跳转，请在司空中核查；未创建新草稿');
-  await chrome.tabs.update(tab.id, { active: true });
-  await chrome.windows.update(tab.windowId, { focused: true });
+  const entryKey = `flight-entry-${job.eventId}`;
+  const saved = await chrome.storage.local.get([key, entryKey]);
+  const lease = await djiWorkspace.inspect();
+  const unavailable = '原计划草稿已关闭、移动或更换，请在司空任务列表核查原任务';
+  let tab = lease?.tab;
+  if (!tab || (lease.role === 'flight' && lease.key !== job.eventId)) throw new Error(unavailable);
+  if (lease.role === 'flight') {
+    if (tab.pendingUrl || ![PLAN_URL, PLAN_URL + '/create-plan'].includes(tab.url)
+        || tab.id !== (saved[key] ?? saved[entryKey]?.tabId)) throw new Error(unavailable);
+    if (tab.url !== PLAN_URL) {
+      const attached = await debuggerSession.acquire(tab.id);
+      try {
+        const original = saved[entryKey] && !saved[entryKey].legacy
+          ? `Boolean((${planDraftGuard.toString()})(${JSON.stringify(PLAN_URL)},${JSON.stringify(job.eventId)})?.clicked)`
+          : `(${matchesLegacyDraft.toString()})(${JSON.stringify(PLAN_URL)},${JSON.stringify(job.name)})`;
+        const result = await chrome.debugger.sendCommand({ tabId: tab.id }, 'Runtime.evaluate', {
+          expression: original, returnByValue: true,
+        });
+        if (evaluationValue(result) !== true) throw new Error(unavailable);
+      } finally { await debuggerSession.release(tab.id, attached); }
+    }
+  } else {
+    const acquired = await djiWorkspace.acquire({ role: 'status', url: PLAN_URL, active: true });
+    tab = await djiWorkspace.waitReady(acquired.id, PLAN_URL);
+  }
+  const current = await chrome.tabs.getInGroup(tab.id, true);
+  if (!current || current.pendingUrl || current.url !== tab.url) throw new Error(unavailable);
+  await chrome.windows.update(current.windowId, { focused: true });
   return { opened: true };
+}
+
+// Called only for an acknowledged cancellation or the native client's explicit
+// release of this event. No other event may lose its current page.
+async function releaseFlightWorkspace(eventId) {
+  const lease = await djiWorkspace.inspect();
+  if (capturing || lease?.role !== 'flight' || lease.key !== eventId) return false;
+  const key = `flight-entry-${eventId}`;
+  const saved = (await chrome.storage.local.get(key))[key];
+  if (saved?.phase !== 'released') {
+    await chrome.storage.local.set({ [key]: { ...saved, tabId: lease.tab?.id ?? saved?.tabId ?? null,
+      phase: 'released', legacy: !saved || saved.legacy === true, detail: '本地任务已结束，请在司空核查原计划' } });
+  }
+  const tab = lease.tab;
+  if (tab) await chrome.tabs.sendMessage(tab.id, { type: 'flight.review.close', eventId }).catch(() => {});
+  if (tab?.url === PLAN_URL && !tab.pendingUrl && (saved?.sawForm || lease.sawDraft || !saved || saved.phase === 'waiting'))
+    return djiWorkspace.release('flight', eventId);
+  if (tab?.status === 'complete' && !tab.pendingUrl && [PLAN_URL, PLAN_URL + '/create-plan'].includes(tab.url)) {
+    const attached = await debuggerSession.acquire(tab.id).catch(() => null);
+    if (!attached) return tab.url === PLAN_URL && (!saved || saved.phase === 'waiting') ? djiWorkspace.release('flight', eventId) : false;
+    try {
+      const result = await chrome.debugger.sendCommand({ tabId: tab.id }, 'Runtime.evaluate', {
+        expression: `((url,id) => {
+          const disposition = (${draftDisposition.toString()})(url,id);
+          if (disposition === 'foreign' || (disposition === 'operator' && !(${readFlightSubmissionIssue.toString()})(url))) return 'manual';
+          return (${retirePlanDraft.toString()})(url,id,(${planDraftGuard.toString()}),(${readFlightSubmissionIssue.toString()}));
+        })(${JSON.stringify(PLAN_URL)},${JSON.stringify(eventId)})`,
+        returnByValue: true,
+      });
+      if (evaluationValue(result) === 'manual') return djiWorkspace.protectManual('flight', eventId, tab.id);
+    } finally { await debuggerSession.release(tab.id, attached); }
+  }
+  return djiWorkspace.release('flight', eventId);
+}
+
+// Previews don't poll platform status. A manually finished draft returning
+// to the list should unblock ordinary work even when no flight job is due.
+async function releaseReturnedFlightWorkspace(lease) {
+  if (capturing || lease?.role !== 'flight') return false;
+  const { tab, key: id } = lease;
+  if (!tab) return djiWorkspace.release('flight', id);
+  if (tab.url !== PLAN_URL || tab.pendingUrl || tab.status !== 'complete') return false;
+  if (!lease.sawDraft) {
+    const entryKey = 'flight-entry-' + id;
+    const claimKey = 'flight-submit-' + id;
+    const saved = await chrome.storage.local.get([entryKey, claimKey]);
+    const entry = saved[entryKey];
+    if (!entry?.sawForm && !saved[claimKey] && !['review', 'released'].includes(entry?.phase)) return false;
+  }
+  return djiWorkspace.release('flight', id);
 }
 async function openAirinsRealtime(job) {
   let tab = Number.isInteger(job.tabId) && job.tabId >= 0
@@ -467,23 +588,41 @@ async function openAirinsRealtime(job) {
 }
 async function watchFlight(job) {
   if (!/^[a-f0-9-]{36}$/.test(job.eventId || '') || typeof job.name !== 'string') throw new Error('巡飞状态参数无效');
-  // Recover the concrete platform reason for an earlier lost submit receipt.
-  // Only inspect this event's original draft and exact plan name; never retry it.
+  const waiting = detail => ({ status: 'waiting_for_draft', eventId: job.eventId, name: job.name, detail });
   const draftKey = `flight-${job.eventId}`;
-  const draftId = (await chrome.storage.local.get(draftKey))[draftKey];
-  const draft = Number.isInteger(draftId) ? await chrome.tabs.get(draftId).catch(() => null) : null;
-  if (draft?.url === `${PLAN_URL}/create-plan`) {
-    const attached = await debuggerSession.acquire(draft.id);
-    try {
-      const response = await chrome.debugger.sendCommand({ tabId: draft.id }, 'Runtime.evaluate', {
-        expression: `(${readFlightSubmissionIssue.toString()})(${JSON.stringify(PLAN_URL)}, ${JSON.stringify(job.name)})`,
-        returnByValue: true,
-      });
-      const issue = evaluationValue(response);
-      if (typeof issue === 'string' && issue) throw new Error(issue);
-    } finally { await debuggerSession.release(draft.id, attached); }
+  const entryKey = `flight-entry-${job.eventId}`;
+  const saved = await chrome.storage.local.get([draftKey, entryKey]);
+  const lease = await djiWorkspace.inspect();
+  if (lease?.role === 'manual' || (lease?.role === 'flight' && lease.key !== job.eventId)) {
+    return waiting('当前司空页面保留着其他草稿，返回计划列表后将继续核查原任务');
   }
-  const tab = await monitorTabFor();
+  if (lease?.role === 'flight' && lease.key === job.eventId) {
+    const draft = lease.tab;
+    if (draft?.pendingUrl || (draft && draft.status !== 'complete')) return waiting('司空原计划页面正在切换，稍后自动核查');
+    if (draft?.url === PLAN_URL + '/create-plan') {
+      // A modal can carry the only platform receipt. Leaving this SPA document
+      // would lose the receipt and could abandon a still-editable manual draft.
+      if (draft.id === saved[draftKey]) {
+        const attached = await debuggerSession.acquire(draft.id);
+        try {
+          const response = await chrome.debugger.sendCommand({ tabId: draft.id }, 'Runtime.evaluate', {
+            expression: `((url,id,name) => ({
+              foreign: (${draftDisposition.toString()})(url,id,name) === 'foreign',
+              issue: ${saved[entryKey] && !saved[entryKey].legacy ? `(${planDraftGuard.toString()})(url,id)?.clicked &&` : ''} (${readFlightSubmissionIssue.toString()})(url,name) || null
+            }))(${JSON.stringify(PLAN_URL)},${JSON.stringify(job.eventId)},${JSON.stringify(job.name)})`,
+            returnByValue: true,
+          });
+          const result = evaluationValue(response);
+          if (result.foreign) await djiWorkspace.protectManual('flight', job.eventId, draft.id);
+          else if (result.issue) throw new Error(result.issue);
+        } finally { await debuggerSession.release(draft.id, attached); }
+      }
+      return waiting('当前草稿仍在司空页面，返回计划列表后将自动按原计划名称核查');
+    }
+    if (!await djiWorkspace.release('flight', job.eventId)) return waiting('司空原草稿仍被占用，稍后自动核查');
+  }
+  const acquired = await djiWorkspace.acquire({ role: 'status', url: PLAN_URL, fresh: true });
+  const tab = await djiWorkspace.waitReady(acquired.id, PLAN_URL);
   const attached = await debuggerSession.acquire(tab.id);
   try {
     const response = await evaluateBackgroundRead(chrome.debugger, tab.id, {
@@ -491,8 +630,8 @@ async function watchFlight(job) {
       awaitPromise: true, returnByValue: true,
     });
     const result = evaluationValue(response);
-    const current = await chrome.tabs.get(tab.id);
-    if (current.url !== PLAN_URL || result.url !== PLAN_URL || result.name !== job.name) throw new Error('司空状态回执不匹配');
+    const current = await chrome.tabs.getInGroup(tab.id);
+    if (current?.url !== PLAN_URL || result.url !== PLAN_URL || result.name !== job.name) throw new Error('司空状态回执不匹配');
     return result;
   } finally { await debuggerSession.release(tab.id, attached); }
 }
@@ -503,44 +642,34 @@ async function syncDjiTasks(job) {
   let result;
   try {
     const response = await evaluateBackgroundRead(chrome.debugger, tab.id, {
-      expression: `(async () => { await (${waitForTaskList.toString()})(${JSON.stringify(tab.url)}); return (${readDjiTasks.toString()})(${JSON.stringify(tab.url)}, ${JSON.stringify({ cursor: job.cursor, includeHistory: job.includeHistory })}); })()`,
+      expression: `(${readDjiTasks.toString()})(${JSON.stringify(tab.url)}, ${JSON.stringify({ cursor: job.cursor, includeHistory: job.includeHistory })})`,
       awaitPromise: true, returnByValue: true,
     }, Math.max(1000, Math.min(35000, 60000 - (Date.now() - started))));
     result = evaluationValue(response);
-    if ((await chrome.tabs.get(tab.id)).url !== tab.url || result.url !== PLAN_URL) throw new Error('司空任务同步期间页面已切换');
+    if ((await chrome.tabs.getInGroup(tab.id))?.url !== tab.url || result.url !== PLAN_URL) throw new Error('司空任务同步期间页面已切换');
   } finally { await debuggerSession.release(tab.id, attached); }
   return { ...result, mediaTabId: null };
 }
 async function syncDjiRoutes() {
-  const project = PLAN_URL.split('#')[0];
-  const tabs = await chrome.tabs.query({ url: 'https://fh.dji.com/*' });
-  const candidates = tabs.filter(tab => tab.status === 'complete' && tab.url?.split('#')[0] === project)
-    .sort((a, b) => Number(b.active) - Number(a.active) || a.id - b.id);
-  if (!candidates.length) throw new Error('请先登录并打开泰州项目，航线同步会复用该页面');
-  let lastError;
-  for (const tab of candidates) {
-    let attached = false;
-    try {
-      attached = await debuggerSession.acquire(tab.id);
-      const response = await evaluateBackgroundRead(chrome.debugger, tab.id, {
-        expression: `(${readDjiRoutes.toString()})(${JSON.stringify(tab.url)})`,
-        awaitPromise: true, returnByValue: true,
-      });
-      const result = evaluationValue(response);
-      if ((await chrome.tabs.get(tab.id)).url !== tab.url || result.url !== PLAN_URL) throw new Error('司空航线同步期间页面已切换');
-      return result;
-    } catch (error) {
-      lastError = error;
-    } finally { await debuggerSession.release(tab.id, attached); }
-  }
-  throw lastError || new Error('司空航线同步失败，请重新验证司空登录状态');
+  const tab = await taskTabFor('routes');
+  const attached = await debuggerSession.acquire(tab.id);
+  try {
+    const response = await evaluateBackgroundRead(chrome.debugger, tab.id, {
+      expression: `(${readDjiRoutes.toString()})(${JSON.stringify(tab.url)})`, awaitPromise: true, returnByValue: true,
+    });
+    const result = evaluationValue(response);
+    if ((await chrome.tabs.getInGroup(tab.id))?.url !== tab.url || result.url !== PLAN_URL) throw new Error('司空航线同步期间页面已切换');
+    return result;
+  } finally { await debuggerSession.release(tab.id, attached); }
 }
-// "打开网站" used to add one more page per click. Bring the page the App
-// already manages to the front and refresh it, so a white page is repaired
-// instead of being left behind next to a new copy.
 async function openBusinessSite(url) {
   if (!allowedUrl(url)) throw new Error('不支持的业务网站');
-  const reserved = new Set([...transientTabs, ...reportTabs.values()]);
+  if (new URL(url).origin === 'https://fh.dji.com') {
+    const tab = await djiWorkspace.acquire({ role: 'open', url, active: true, resetUrl: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+    return { opened: true };
+  }
+  const reserved = transientTabs;
   const existing = (await chrome.tabs.query({ url: SITE_PATTERNS }))
     .find(tab => !reserved.has(tab.id) && !tab.pendingUrl && tab.url === url);
   let tab;
@@ -552,8 +681,31 @@ async function openBusinessSite(url) {
   return { opened: true };
 }
 async function bridgeTabs() {
-  return (await chrome.tabs.query({ url: SITE_PATTERNS })).filter(tab => allowedUrl(tab.url)).slice(0, 100)
-    .map(({ id, title, url, status }) => ({ id, title: (title || '').slice(0, 1000), url, status }));
+  const tabs = (await chrome.tabs.query({ url: SITE_PATTERNS }))
+    .filter(tab => allowedUrl(tab.url)).sort((a, b) => a.index - b.index).slice(0, 100);
+  const purposes = await djiTabPurposes(tabs);
+  return tabs.map(({ id, title, url, status }) => ({ id, title: (title || '').slice(0, 1000), url, status, purpose: purposes.get(id) }));
+}
+async function workspaceActivity() {
+  let state = await djiWorkspace.inspect();
+  if (state?.role === 'flight' && await releaseReturnedFlightWorkspace(state)) state = await djiWorkspace.inspect();
+  let owner = null;
+  if (state?.role === 'flight') owner = { kind: 'draft', eventId: state.key };
+  if (state?.role === 'media') owner = { kind: 'media', mediaKey: state.key };
+  if (state?.role === 'manual') owner = { kind: 'manual' };
+  // Chrome can continue an ordinary navigation after its reader's lease
+  // ends. Keep the next job queued until the committed document is visible.
+  const tab = state?.tab;
+  const navigating = !owner && tab && (tab.status === 'loading' || tab.pendingUrl ||
+    (state.navigationSent && state.fromUrl === tab.url));
+  return { djiWorkspaceOwner: owner, activeWorkspace: !!navigating || readScheduler.activeWorkspace(),
+    activeReadCount: readScheduler.activeReadCount() };
+}
+
+async function releaseWorkspaceOwner(owner) {
+  if (owner?.kind === 'draft') return releaseFlightWorkspace(owner.eventId);
+  if (owner?.kind === 'media') return djiWorkspace.release('media', owner.mediaKey);
+  return false;
 }
 function reportJob(job) { return ['flight-dji-list', 'flight-dji-image'].includes(job?.type); }
 async function keepAlive() {
@@ -561,7 +713,8 @@ async function keepAlive() {
   keepingAlive = true;
   try {
     // No CDP operations and no job claims while the existing batch runs.
-    await post('heartbeat', { version: chrome.runtime.getManifest().version, tabs: await bridgeTabs(), busy: true });
+    await post('heartbeat', { version: chrome.runtime.getManifest().version, tabs: await bridgeTabs(), busy: true, singleJob: true,
+      ...await workspaceActivity() });
   } catch {
     // A transient failure must not cancel or replay a potentially submitted job.
   } finally { keepingAlive = false; }
@@ -576,14 +729,10 @@ async function executeJob(job) {
   const healthCapture = (tabId, innerJob) => capture(tabId, {...innerJob, healthProgress, expiresAt:job.expiresAt});
   try {
     if (typeof job.eventId === 'string') await tabJanitor.touchFlight(job.eventId);
-    if (job.type === 'dji-status') await tabJanitor.touchMonitor();
     if (job.type === 'open-business-site') result = { data: await openBusinessSite(job.url) };
-    else result = { data: job.type === "dji-tasks" ? await syncDjiTasks(job) : job.type === "dji-routes" ? await syncDjiRoutes(job) : job.type === "dji-weather" ? await openDjiWeather(chrome, capture) : job.type === "dji-submit" ? await submitFlight(job) : job.type === "dji-open-prepared" ? await openPreparedFlight(job) : job.type === "dji-status" ? await watchFlight(job) : job.type === "dji-prepare" ? await prepareFlight(job) : job.type === "airins-realtime" ? await openAirinsRealtime(job) : job.type === 'airins-health-open' ? await openAirinsForHealth(chrome, healthCapture, {progress:healthProgress}) : job.type === 'dji-health-open' ? await openDjiForHealth(chrome, healthCapture, {progress:healthProgress}) : job.type === 'jiangsu-health' ? await prepareJiangsuForHealth(chrome, healthCapture, {}, enterJiangsuBusiness) : await capture(job.tabId, {...job, healthProgress}) };
+    else result = { data: job.type === "dji-tasks" ? await syncDjiTasks(job) : job.type === "dji-routes" ? await syncDjiRoutes(job) : job.type === "dji-weather" ? await openDjiWeather(djiWorkspace, capture) : job.type === "dji-submit" ? await submitFlight(job) : job.type === "dji-open-prepared" ? await openPreparedFlight(job) : job.type === "dji-status" ? await watchFlight(job) : job.type === "dji-prepare" ? await prepareFlight(job) : job.type === "airins-realtime" ? await openAirinsRealtime(job) : job.type === 'airins-health-open' ? await openAirinsForHealth(chrome, healthCapture, {progress:healthProgress}) : job.type === 'dji-health-open' ? await openDjiForHealth(chrome, djiWorkspace, captureOnce, {progress:healthProgress, deadline: job.expiresAt}) : job.type === 'jiangsu-health' ? await prepareJiangsuForHealth(chrome, healthCapture, {}, enterJiangsuBusiness) : await capture(job.tabId, {...job, healthProgress}) };
   } catch (error) {
     result = { error: (error.message || String(error)).split("\n")[0].slice(0, 300) };
-    // A white or frozen FlightHub page fails every read the same way. Refresh
-    // the App's own page now so the client's next retry meets a fresh one.
-    if (job.type === 'dji-tasks' || job.type === 'dji-status') await tabJanitor.recover(job.type, result.error).catch(() => {});
   }
   try { await post("complete", { id: job.id, ...result }); } catch { /* Never replay a job. */ }
   return result;
@@ -595,26 +744,27 @@ async function heartbeat() {
   try {
     const tabs = await bridgeTabs();
     await debuggerSession.maintain(tabs);
-    const response = await post("heartbeat", { version: chrome.runtime.getManifest().version, tabs, singleJob: true, busy: readScheduler.active() });
+    const response = await post("heartbeat", { version: chrome.runtime.getManifest().version, tabs, singleJob: true,
+      parallelReads: workspaceSchedulingSupported, busy: workspaceSchedulingSupported ? readScheduler.busy() : readScheduler.active(),
+      ...await workspaceActivity() });
+    workspaceSchedulingSupported = response.djiWorkspaceSupported === true;
+    keepAliveSupported = response.keepAliveSupported === true;
     lastClientContact = Date.now();
-    if (response.parallelReadsSupported) {
+    if (response.releaseDjiWorkspaceOwner && await releaseWorkspaceOwner(response.releaseDjiWorkspaceOwner).catch(() => false)) rerunRequested = true;
+    if (response.parallelReadsSupported && (workspaceSchedulingSupported || response.jobs?.length === 1)) {
       readScheduler.dispatch(response.jobs || []);
       await chrome.action.setBadgeText({ text: '' });
       await chrome.action.setTitle({ title: '桌面客户端已连接' });
       return;
     }
-    keepAliveSupported = response.keepAliveSupported === true;
     // Return to native scheduling after every job so newly queued weather can
     // pass background work. Older clients retain the legacy batch protocol.
     if (response.singleJobSupported && response.jobs?.length) rerunRequested = true;
     const jobs = prioritizeHealthJobs(response.jobs || [], tabs);
-    const serial = jobs.filter(job => !reportJob(job));
-    const parallel = jobs.filter(reportJob);
-    for (const job of serial) {
+    for (const job of jobs) {
       const result = await executeJob(job);
       if (['airins-health-open', 'dji-health-open', 'jiangsu-health'].includes(job.type) && result?.data) preparedSite = true;
     }
-    if (parallel.length) await Promise.all(parallel.map(executeJob));
     await chrome.action.setBadgeText({ text: "" });
     await chrome.action.setTitle({ title: "桌面客户端已连接" });
   } catch {
@@ -629,30 +779,22 @@ async function heartbeat() {
     }
   }
 }
+let startupScheduled = false;
 function start() {
+  if (startupScheduled) return;
+  startupScheduled = true;
   void chrome.alarms.create("desktop-heartbeat", { periodInMinutes: 0.5 });
-  // Close finished and leftover background pages at worker start and every
-  // few minutes afterwards, so a slow Windows Chrome never accumulates them.
-  void cleanupExpiredReportTabs().then(() => tabJanitor.sweep({ startup: true })).catch(() => {});
+  // Finish startup cleanup before claiming jobs that create or migrate tabs.
+  void djiWorkspace.inspect().then(() => tabJanitor.sweep({ startup: true }))
+    .catch(() => {}).finally(() => void heartbeat());
   void chrome.alarms.clear("airins-chart-sweep");
   void chrome.alarms.create(SWEEP_ALARM, { periodInMinutes: SWEEP_MINUTES });
-  void heartbeat();
 }
 chrome.runtime.onInstalled.addListener(start);
 chrome.runtime.onStartup.addListener(start);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "desktop-heartbeat") void heartbeat();
-  if (alarm.name === SWEEP_ALARM) void cleanupExpiredReportTabs().then(() => tabJanitor.sweep()).catch(() => {});
-});
-// The periodic bridge heartbeat coalesces tab changes during page loads.
-chrome.tabs.onRemoved.addListener((tabId) => {
-  void (async () => {
-    for (const [key, current] of reportTabs) {
-      if (current !== tabId) continue;
-      reportTabs.delete(key);
-      await chrome.storage.local.remove(REPORT_TAB_PREFIX + key).catch(() => {});
-    }
-  })();
+  if (alarm.name === SWEEP_ALARM) void tabJanitor.sweep().catch(() => {});
 });
 chrome.debugger.onDetach.addListener((source, reason) => { if (source.tabId !== undefined) debuggerSession.detached(source.tabId, reason); });
 chrome.action.onClicked.addListener(() => { debuggerSession.resume(); void heartbeat(); });
@@ -667,10 +809,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }
     const key = `flight-review-${message.eventId}`;
     void chrome.storage.local.get(key).then(async stored => {
-      if (!stored[key] || stored[key].tabId !== sender.tab.id) { respond({ ok: false, error: '核对任务已结束' }); return; }
+      if (stored[key]?.tabId !== sender.tab.id || !await eventFlightTab(djiWorkspace, message.eventId, sender.tab.id)) {
+        respond({ ok: false, error: '核对任务已结束' }); return;
+      }
       try {
         await post('cancel-flight', { eventId: message.eventId });
         await chrome.storage.local.set({ [key]: { ...stored[key], canceled: true, canceledAt: Date.now() } });
+        // Cancellation has already reached the desktop client and is durable.
+        void releaseFlightWorkspace(message.eventId).then(released => { if (released) void heartbeat(); }).catch(() => {});
         respond({ ok: true });
       } catch (error) {
         respond({ ok: false, error: error.message || '取消任务失败' });

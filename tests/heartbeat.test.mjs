@@ -7,16 +7,33 @@ import { readOnlyJob, createReadScheduler } from '../extension/src/read-schedule
 const source = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
 const loop = source.slice(source.indexOf('async function bridgeTabs()'), source.indexOf('\nfunction start()'));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
-function fixture(post, capture, now = Date.now) {
+function fixture(post, capture, now = Date.now, extras = {}) {
   const context = vm.createContext({
     chrome: { runtime: { getManifest: () => ({ version: '0.7.17' }) }, tabs: { query: async () => [] }, action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} } },
-    SITE_PATTERNS: [], allowedUrl: () => true, debuggerSession: { maintain: async () => {} },
-    createReadScheduler,
+    djiTabPurposes: async () => new Map(), SITE_PATTERNS: [], allowedUrl: () => true, debuggerSession: { maintain: async () => {} },
+    djiWorkspace: {inspect: async () => null},
+    createReadScheduler, ...extras,
     prioritizeHealthJobs: jobs => jobs, post, capture, Date: { now },
   });
-  vm.runInContext('let polling = false, rerunRequested = false, keepingAlive = false, keepAliveSupported = false, lastClientContact = 0;\n' + loop + '\nconst readScheduler = createReadScheduler(executeJob, () => void heartbeat());', context);
+  vm.runInContext('let polling = false, rerunRequested = false, keepingAlive = false, keepAliveSupported = false, workspaceSchedulingSupported = false, lastClientContact = 0;\n' + loop + '\nconst readScheduler = createReadScheduler(executeJob, () => void heartbeat());', context);
   return () => vm.runInContext('heartbeat()', context);
 }
+
+test('the diagnostic inventory follows the Chrome tab strip even when IDs are out of order', async () => {
+  const tabs = [
+    { id: 12, index: 7, url: 'https://fh.dji.com/plan' },
+    { id: 81, index: 3, url: 'https://fh.dji.com/team' },
+  ];
+  const context = vm.createContext({
+    chrome: { tabs: { query: async () => tabs } },
+    SITE_PATTERNS: [], allowedUrl: () => true,
+    djiTabPurposes: async () => new Map([[81, '机场天气采集'], [12, '任务同步与状态核查']]),
+  });
+  const inventory = await vm.runInContext(loop + '\nbridgeTabs()', context);
+  assert.deepEqual(Array.from(inventory, tab => [tab.id, tab.purpose]), [
+    [81, '机场天气采集'], [12, '任务同步与状态核查'],
+  ]);
+});
 
 test('long-running work keeps renewing the lease without claiming or executing concurrent jobs', async () => {
   const entered = deferred(), release = deferred();
@@ -127,4 +144,64 @@ test('requests one job at a time and renews without claiming while a read is act
   await run();
   assert.equal(claims, 1);
   held.resolve(); await completed.promise;
+});
+
+test('a delayed release for another owner does not interrupt other sites or trigger a heartbeat loop', async () => {
+  const state = {role: 'media', key: 'new'};
+  let beats = 0, releases = 0;
+  const completed = deferred();
+  const run = fixture(async (path, message) => {
+    if (path === 'complete') { completed.resolve(); return {}; }
+    beats++;
+    assert.equal(message.djiWorkspaceOwner.mediaKey, 'new');
+    assert.equal(message.parallelReads, beats > 1);
+    return {parallelReadsSupported: true, djiWorkspaceSupported: true,
+      releaseDjiWorkspaceOwner: {kind: 'media', mediaKey: 'old'},
+      jobs: beats === 1 ? [{id:'air', type:'capture', tabId:5}] : []};
+  }, async id => {assert.equal(id, 5); return {};}, Date.now, {
+    djiWorkspace: {inspect: async () => state, release: async (role, key) => {
+      assert.deepEqual([role, key], ['media', 'old']);
+      releases++;
+      if (releases === 1) throw new Error('storage temporarily unavailable');
+      return false;
+    }},
+  });
+  await run(); await completed.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(beats, 2);
+  assert.equal(releases, 2);
+});
+
+test('an interrupted navigation keeps the workspace busy until Chrome commits, independently of the owner', async () => {
+  const tab = {id: 4, status: 'complete', url: 'old'};
+  const state = {role: 'weather', tab, fromUrl: 'old', navigationSent: true};
+  const activity = [];
+  const run = fixture(async (_path, message) => {
+    activity.push([message.activeWorkspace, message.activeReadCount, message.djiWorkspaceOwner?.kind]);
+    return {jobs: []};
+  }, () => assert.fail(), Date.now, {djiWorkspace:{inspect:async()=>state}});
+  await run();
+  tab.status = 'loading'; tab.url = 'new'; await run();
+  tab.status = 'complete'; await run();
+  state.role = 'manual'; await run();
+  assert.deepEqual(activity, [[true,0,undefined],[true,0,undefined],[false,0,undefined],[false,0,'manual']]);
+});
+
+test('after a draft is released the next heartbeat reports the actual successor', async () => {
+  let owner = { role: 'flight', key: 'original' };
+  const beats = [];
+  const run = fixture(async (_path, message) => {
+    beats.push(message.djiWorkspaceOwner?.eventId);
+    return {jobs: [], releaseDjiWorkspaceOwner: beats.length === 1 ? {kind:'draft',eventId:'second'} : null};
+  }, () => assert.fail(), Date.now, {
+    djiWorkspace: {inspect:async()=>owner},
+    releaseReturnedFlightWorkspace: async state => {
+      if (state.key !== 'original') return false;
+      owner = {role:'flight',key:'second'};
+      return true;
+    },
+    releaseFlightWorkspace: async key => {assert.equal(key, 'second'); owner = null; return true;},
+  });
+  await run(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(beats, ['second', undefined]);
 });

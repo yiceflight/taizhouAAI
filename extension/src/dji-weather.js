@@ -1,4 +1,3 @@
-import { reloadForRead } from './page-load.js';
 import { PLAN_URL } from './flight-plan.js';
 
 // Two 12s API requests plus up to 20s for the platform component; leave
@@ -6,36 +5,10 @@ import { PLAN_URL } from './flight-plan.js';
 export const WEATHER_READ_TIMEOUT_MS = 50000;
 
 export const WEATHER_URL = PLAN_URL.replace('#/plan', '#/team');
-// Use a dedicated background tab so a refresh neither navigates the user's
-// project nor reuses an old component's cached forecast. No device commands.
-export async function openDjiWeather(chrome, capture) {
-  const { weatherTabId } = await chrome.storage.local.get('weatherTabId');
-  let tab = weatherTabId && await chrome.tabs.get(weatherTabId).catch(() => null);
-  // Retain ownership across login/other redirects. A failed background read
-  // must not abandon its tab and create another one every 30 seconds.
-  if (tab && (tab.pendingUrl || tab.url) !== WEATHER_URL) {
-    throw new Error('司空气象页面已跳转，请在现有页面完成登录后打开泰州项目天气页，或关闭该页面后刷新天气');
-  }
-  if (tab?.url === WEATHER_URL) {
-    await reloadForRead(chrome, tab, 25000);
-  }
-  else {
-    tab = await chrome.tabs.create({ url: WEATHER_URL, active: false });
-    await chrome.storage.local.set({ weatherTabId: tab.id });
-  }
-  const deadline = Date.now() + 25000;
-  while (Date.now() < deadline) {
-    const current = await chrome.tabs.get(tab.id);
-    if (current.status === 'complete') {
-      if (current.url !== WEATHER_URL) throw new Error('请在 Chrome 登录司空并打开泰州项目后刷新天气');
-      if (current.autoDiscardable === true) await chrome.tabs.update(current.id, { autoDiscardable: false }).catch(() => {});
-      return capture(tab.id, { type: 'dji-weather' });
-    }
-    const target = current.pendingUrl || current.url;
-    if (target && target !== 'about:blank' && target !== WEATHER_URL) throw new Error('司空气象页面发生跳转，请检查登录状态');
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  throw new Error('司空气象页面加载超时');
+export async function openDjiWeather(workspace, capture) {
+  const tab = await workspace.acquire({ role: 'weather', url: WEATHER_URL, fresh: true });
+  await workspace.waitReady(tab.id, WEATHER_URL, { timeoutMs: 25000 });
+  return capture(tab.id, { type: 'dji-weather' });
 }
 
 // Serialized into the authorized FlightHub page. Tokens stay in that page.

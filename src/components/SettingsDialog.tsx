@@ -8,7 +8,7 @@ import { windDirections, windDirectionForRule } from '../lib/windDirections';
 type RoutesView = { routes: FlightRoute[]; selected?: string | null; syncedAt?: number | null };
 
 type Props = { settings: WorkspaceSettings; flightReady?: boolean; routes?: FlightRoute[]; selectedRoute?: string; routesSyncedAt?: number | null; diagnosticTabs?: DiagnosticTag[]; diagnosticVersion?: string; onClose: () => void; onSaved: () => Promise<void>; onRoutesChanged?: () => Promise<void>; onDataCleared?: () => Promise<void> };
-type DiagnosticTag = { id: number; url: string; status: string; session: string };
+type DiagnosticTag = { purpose?: string; id: number; url: string; status: string; session: string };
 const analyses = ['火点', '工地', '裸土', '扬尘', '河道', '人为干扰'];
 
 function RouteRefreshIcon({ spinning = false }: { spinning?: boolean }) {

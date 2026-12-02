@@ -59,3 +59,14 @@ it('reports which pages are open without their parameters', () => {
   expect(environment.tabCount).toBe(120);
   expect(environment.tabs).toHaveLength(100);
 });
+
+it('shows and sends the same FlightHub purposes with each tab ID and only the route', async () => {
+  const tab = { id: 23, session: 'one', url: 'https://fh.dji.com/project#/media?pid=private', purpose: '报告媒体采集' };
+  ipc.invoke.mockResolvedValue('已发送');
+  await act(async () => root.render(<DiagnosticReportSection disabled={false} onBusyChange={() => {}} tabs={[tab]} />));
+  expect(document.querySelector('details')?.textContent).toContain('页面 23 · 报告媒体采集');
+  await act(async () => document.querySelector('button')!.click());
+  expect(ipc.invoke).toHaveBeenCalledWith('report_diagnostics', {
+    environment: expect.objectContaining({ tabs: [{ ...tab, url: 'https://fh.dji.com/project#/media' }] }),
+  });
+});

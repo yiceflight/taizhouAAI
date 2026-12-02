@@ -34,7 +34,7 @@ export function SetupPanel({ bridge, state, busy, onCheck, openSite }: Props) {
       <span className={`site-number ${health?.state === 'ready' ? 'success' : ''}`}>{health?.state === 'ready' ? '✓' : index + 2}</span>
       <div className="health-copy"><h4>{site.name}</h4><p>{message}</p>
         {checking && <small>{purpose}</small>}
-        {progress && <small>本次已用 {progress.elapsedSeconds} 秒 · {progress.dispatched ? '本轮验证' : '接收任务'}最多再等待 {progress.remainingSeconds} 秒</small>}
+        {progress && <small>本次已用 {progress.elapsedSeconds} 秒 · {progress.remainingSeconds == null ? '等待司空工作页可用' : `${progress.dispatched ? '本轮验证' : '接收任务'}最多再等待 ${progress.remainingSeconds} 秒`}</small>}
         {progress && progress.elapsedSeconds >= 15 && <small className="health-wait-hint">等待较久，可打开网站查看是否白屏或要求登录；超时后会显示原因并自动复查。</small>}
         {checking && health?.checkedAt && <small>上次结果：{health.message}</small>}
         <small>{health?.checkedAt ? `上次验证 ${health.checkedAt}` : site.description}</small>

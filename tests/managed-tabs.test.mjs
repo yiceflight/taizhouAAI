@@ -85,3 +85,39 @@ test('reuses and merges duplicate same-named groups after a worker restart', asy
   assert.equal(f.tabs.get(20).windowId, 1);
   assert.equal(f.groups.size, 2);
 });
+
+test('event lookup and activation leave a moved personal tab pinned in its own window', async () => {
+  const f = fixture(), chrome = createManagedChrome(f.api);
+  const owned = await chrome.tabs.create({ url: 'https://fh.dji.com/' });
+  assert.equal((await chrome.tabs.getInGroup(owned.id, true)).active, true);
+  const personal = f.tabs.get(owned.id);
+  Object.assign(personal, { groupId: -1, windowId: 7, pinned: true, active: false });
+  assert.equal(await chrome.tabs.getInGroup(owned.id), null);
+  assert.equal(await chrome.tabs.getInGroup(owned.id, true), null);
+  assert.equal(personal.groupId, -1);
+  assert.equal(personal.windowId, 7);
+  assert.equal(personal.pinned, true);
+  assert.equal(personal.active, false);
+});
+
+test('repeated group lookups keep the stored group ID and guarded actions cannot adopt a moved tab', async () => {
+  const f = fixture();
+  let writes = 0;
+  for (const storage of [f.api.storage.session, f.api.storage.local]) {
+    const save = storage.set;
+    storage.set = async (...args) => { writes++; return save(...args); };
+  }
+  const chrome = createManagedChrome(f.api);
+  const tab = await chrome.tabs.create({ url: 'https://fh.dji.com/', active: false });
+  const originalWrites = writes;
+  for (let i = 0; i < 10; i++) await chrome.tabs.getInGroup(tab.id);
+  assert.ok(originalWrites > 0);
+  assert.equal(writes, originalWrites);
+  const changed = await chrome.tabs.updateInGroup(tab.id, { active: true }, t => t.url === 'wrong');
+  assert.equal(changed, null);
+  f.tabs.get(tab.id).groupId = -1;
+  assert.equal(await chrome.tabs.updateInGroup(tab.id, { active: true }, () => true), null);
+  assert.equal(await chrome.tabs.removeInGroup(tab.id, () => true), false);
+  assert.equal(f.tabs.get(tab.id).groupId, -1);
+  assert.equal(f.tabs.get(tab.id).active, false);
+});

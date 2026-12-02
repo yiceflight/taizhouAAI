@@ -4,13 +4,14 @@ export type Point = { time:number; pm25:number|null; longitude:number|null; lati
 export type CollectedFlight = { dataGeneration?: number; withoutAirData?:boolean; localEventId?:string|null; mission:Mission; air:{ url:string;missionId:number;unit:string;points:Point[];chart?:{map?:{method:string;missionId:number;dataUrl:string;originalDataUrl:string;width:number;height:number}|null;method:string;sourceChannel:string;missionId:number;startTime:number;endTime:number;pointCount:number;maximum:number;minimum:number;capturedAt:number;width:number;height:number;dataUrl:string}|null;channels?:Record<string,{sourceChannel:string;unit:string;values:(number|null)[]}> }; media:{url:string;folder:string;files:string[]};photos:{name:string;dataUrl:string;kind:string;presentation?:{method:string;width:number;height:number;imageRect?:{x:number;y:number;width:number;height:number};annotationCount:number;labels:string[];capturedAt:number;dataUrl:string|null}|null}[] };
 export type FlightSummary = { withoutAirData?:boolean; localEventId?:string|null; id:string;createdAt:number;title:string;path:string;photoCount:number;issueCount?:number|null;pointCount:number;warning:string;mission?:Mission|null;airUrl?:string;mediaUrl?:string };
 export type FlightTime = { startTime: number; endTime: number; durationMs: number; source: 'dji-plan'; precision: 'minute' };
-export type LocalFlightEvent = { id:string; observedAt:string; name:string; status:string; source?:string; potassium?:number|null; pm25?:number|null; route?:string|null; error?:string|null; launchAt?:number|null; statusCheckError?:string|null; statusCheckedAt?:number|null; weatherOverrideConfirmedAt?:number|null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
+export type LocalFlightEvent = { id:string; observedAt:string; name:string; status:string; source?:string; potassium?:number|null; pm25?:number|null; route?:string|null; error?:string|null; launchAt?:number|null; retryAt?:number|null; manualConfirmation?:boolean|null; preview?:boolean; statusCheckError?:string|null; statusCheckedAt?:number|null; weatherOverrideConfirmedAt?:number|null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
 
 export type DjiTask = { mission: Mission; status: string; mediaReady: boolean; noMedia?: boolean; taskId?: string; mediaFolderId?: number | null; mediaUploadedCount?: number; mediaExpectedCount?: number; plannedStartTime?: number; actualTimeMissing?: boolean; taskType?: string; routeName?: string; partialReason?: string };
 export const flightKey = (mission: Mission) => `flight-${mission.startTime}-${mission.endTime}-${mission.missionName}`;
 export type PatrolTask = { key: string; mission: Mission | null; report: FlightSummary | null; localEvent?: LocalFlightEvent; djiTask?: DjiTask };
-const shanghaiDay = (value: number) => value > 0 && Number.isFinite(value)
-  ? new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(value))
+const beijingDate = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
+export const shanghaiDay = (value: number) => value > 0 && Number.isFinite(value)
+  ? beijingDate.format(value)
   : '';
 function patrolTaskDay(task: PatrolTask): string {
   const start = task.djiTask?.mission.startTime || task.djiTask?.plannedStartTime || task.mission?.startTime || task.report?.mission?.startTime || 0;
@@ -57,8 +58,25 @@ export function localFlightOriginLabel(event: LocalFlightEvent): string {
   const label = missionOriginLabel({ missionName: event.name });
   return label === '司空平台任务' ? '本应用 · 手动起飞' : label;
 }
-export function localFlightDisplay(event: LocalFlightEvent): { label: string; action: string; submitted: boolean } {
+export function preparationRetryAt(event: LocalFlightEvent | null | undefined): number | null {
+  const due = event?.retryAt;
+  if (!event || event.resolvedAt || typeof due !== 'number' || !Number.isFinite(due) || due <= 0) return null;
+  if (event.status === 'preparing') return due;
+  if (event.status === 'failed' && event.source === 'auto' && !event.preview && !event.manualConfirmation) return due;
+  return null;
+}
+
+export function localFlightDisplay(event: LocalFlightEvent, current: boolean): { label: string; action: string; submitted: boolean } {
   const submitted = ['submitting', 'submitted', 'uncertain', 'flying', 'paused', 'completed', 'flight_error'].includes(event.status);
+  const retryAt = preparationRetryAt(event);
+  if (retryAt !== null) {
+    if (!current) return { label: '本次准备未完成', action: '查看准备记录', submitted: false };
+    return {
+      label: event.status === 'preparing' ? '等待司空页面就绪' : '等待自动重试',
+      action: `下次自动检查时间 ${beijingTime(retryAt)}（北京时间）`,
+      submitted: false,
+    };
+  }
   const states: Record<string, [string, string]> = {
     countdown: ['等待起飞检查', '等待倒计时结束'],
     preparing: event.source === 'preview' ? ['正在演练填写', '仅演练 · 不提交起飞'] : ['正在准备起飞', '等待起飞前检查'],

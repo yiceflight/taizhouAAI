@@ -6,10 +6,11 @@ import { evaluateBackgroundRead } from '../extension/src/background-read.js';
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 test('background reads stay bounded while serial work is blocked', async () => {
-  const gate = deferred(), started = [], done = [];
+  const gate = deferred(), batchGate = deferred(), started = [], done = [];
   const scheduler = createReadScheduler(async job => {
     started.push(job.id);
     if (job.type === 'dji-status' || job.id === 'slow') await gate.promise;
+    else await batchGate.promise;
     done.push(job.id);
   }, () => {});
   scheduler.dispatch([{ id: 'serial', type: 'dji-status' }, { id: 'slow', type: 'site-health' }]);
@@ -18,8 +19,13 @@ test('background reads stay bounded while serial work is blocked', async () => {
   scheduler.dispatch(jobs); scheduler.dispatch(jobs);
   await tick();
   assert.equal(started.length, 4);
-  assert.equal(done.length, 2);
+  assert.equal(done.length, 0);
+  assert.equal(scheduler.activeReadCount(), 3);
   assert.equal(scheduler.busy(), true);
+  batchGate.resolve(); await tick();
+  assert.equal(done.length, jobs.length);
+  assert.equal(new Set(done).size, jobs.length);
+  assert.equal(scheduler.activeReadCount(), 1);
   gate.resolve(); await tick();
   assert.equal(scheduler.active(), false);
   for (const type of ['dji-prepare', 'dji-submit', 'dji-status', 'dji-weather', 'dji-tasks']) assert.equal(readOnlyJob({ type }), false);

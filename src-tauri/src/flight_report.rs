@@ -130,6 +130,8 @@ pub struct Collected {
 #[serde(rename_all = "camelCase")]
 pub struct CollectRequest {
     #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
     pub no_media: bool,
     #[serde(default)]
     pub without_air_data: bool,
@@ -142,6 +144,18 @@ pub struct CollectRequest {
     pub sniff_session: Option<String>,
     pub sniff_tab_id: Option<i64>,
     pub mission: Mission,
+}
+
+pub(crate) fn require_report_day(automatic: bool, start_ms: i64, now: DateTime<Utc>) -> Result<(), String> {
+    if automatic {
+        let beijing = FixedOffset::east_opt(8 * 3600).unwrap();
+        let start_day = DateTime::from_timestamp_millis(start_ms)
+            .map(|start| start.with_timezone(&beijing).date_naive());
+        if start_day != Some(now.with_timezone(&beijing).date_naive()) {
+            return Err("航次已跨日，可在巡查任务中手动生成报告。".into());
+        }
+    }
+    Ok(())
 }
 
 fn media_key(request: &CollectRequest) -> String {
@@ -857,8 +871,11 @@ fn persist_dji_tasks(db: &mut rusqlite::Connection, result: &Value) -> Result<Va
                 .unwrap_or_else(|| report_key(&task.mission, None))
         })
         .collect();
-    read_dji_tasks(db)?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
+    let mut previous_by_id: HashMap<String, DjiTask> = read_dji_tasks(&tx)?
+        .into_iter()
+        .filter_map(|task| Some((task.task_id.clone()?, task)))
+        .collect();
     if let Some(authoritative) = scanned_task_keys(&tx, result, &incoming_keys)? {
         let mut statement = tx
             .prepare("SELECT task_key FROM dji_report_tasks")
@@ -876,7 +893,16 @@ fn persist_dji_tasks(db: &mut rusqlite::Connection, result: &Value) -> Result<Va
             }
         }
     }
-    for task in incoming {
+    for mut task in incoming {
+        // API-only reads can omit the descriptive columns seen on a prior
+        // rendered row. Only the same platform execution can supply them.
+        if let Some(previous) = task.task_id.as_ref().and_then(|id| previous_by_id.remove(id)) {
+            task.task_type = task.task_type.or(previous.task_type);
+            task.route_name = task.route_name.or(previous.route_name);
+            if task.status == "部分执行" && previous.status == task.status {
+                task.partial_reason = task.partial_reason.or(previous.partial_reason);
+            }
+        }
         let m = &task.mission;
         if m.mission_id != 0
             || m.mission_name.trim().is_empty()
@@ -920,6 +946,9 @@ fn persist_dji_tasks(db: &mut rusqlite::Connection, result: &Value) -> Result<Va
         }
         tx.execute("INSERT INTO dji_report_tasks(task_key,payload) VALUES (?1,?2) ON CONFLICT(task_key) DO UPDATE SET payload=excluded.payload",
             params![key, serde_json::to_string(&task).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+        if let Some(id) = task.task_id.clone() {
+            previous_by_id.insert(id, task);
+        }
     }
     crate::flight::reconcile_ended_tasks(&tx, &read_dji_tasks(&tx)?)?;
     // Commit the progress with the records; failed writes replay the same page.
@@ -954,13 +983,27 @@ pub async fn collect_flight_report(
         "巡查报告采集开始",
         serde_json::json!({}),
     );
+    let req = &request;
+    // Keep the browser's media owner recognised across the list, per-image
+    // reads, local cache lookups and explicit close, including early returns.
+    let _media_collection = if req.no_media { None } else {
+        Some(bridge.begin_media_collection(&req.dji_session, media_key(req)).await)
+    };
+    let check_day = || require_report_day(req.automatic, req.mission.start_time, Utc::now());
+    let read = |session, tab_id, mut job: Value| {
+        if req.automatic {
+            job["automaticReportStart"] = json!(req.mission.start_time);
+        }
+        bridge.request(session, tab_id, job)
+    };
+    let mut media_tab_open = false;
     let result = async {
+        check_day()?;
         if request.without_air_data {
             crate::readiness::require_report_media(&app)?;
         } else {
             crate::readiness::require_report(&app)?;
         }
-        let req = request;
         if req.mission.end_time > Utc::now().timestamp_millis() - 60000 {
             return Err("请等待飞行结束并完成上传至少 1 分钟。".into());
         }
@@ -970,13 +1013,11 @@ pub async fn collect_flight_report(
         let air: AirData = if req.without_air_data {
             AirData { url: String::new(), mission_id: 0, unit: String::new(), points: vec![], channels: HashMap::new(), chart: None }
         } else if let Some(air) = cached_air { air } else { serde_json::from_value(
-            bridge
-                .request(
-                    req.sniff_session.clone().ok_or("请选择可飞页面")?,
-                    req.sniff_tab_id.ok_or("请选择可飞页面")?,
-                    json!({"type":"flight-airins","missionId":req.mission.mission_id,"captureChart":true,"chunkMapOriginal":true}),
-                )
-                .await?,
+            read(
+                req.sniff_session.clone().ok_or("请选择可飞页面")?,
+                req.sniff_tab_id.ok_or("请选择可飞页面")?,
+                json!({"type":"flight-airins","missionId":req.mission.mission_id,"captureChart":true,"chunkMapOriginal":true}),
+            ).await?,
         )
         .map_err(|e| format!("可飞格式错误：{e}"))? };
         if !req.without_air_data && air.chart.as_ref().is_none_or(|c| c.map.is_none()) {
@@ -1002,19 +1043,19 @@ pub async fn collect_flight_report(
             }
             Media { url: format!("https://fh.dji.com{PROJECT}#/plan"), folder: "司空计划：无媒体文件".into(), files: vec![], file_pages: HashMap::new(), no_media: true, root_folder_id: None }
         } else {
-            let media_key = media_key(&req);
+            let media_key = media_key(req);
             let known = read_dji_tasks(&database(&app)?)?;
             let matches: Vec<_> = known.iter().filter(|task| !task.actual_time_missing && task.media_ready
                 && task.mission.mission_name == req.mission.mission_name
                 && task.mission.start_time == req.mission.start_time && task.mission.end_time == req.mission.end_time).collect();
             let folder_id = if matches.len() == 1 { matches[0].media_folder_id } else { None };
-            let media_value = bridge
-                .request(
-                    req.dji_session.clone(),
-                    req.dji_tab_id,
-                    json!({"type":"flight-dji-list","startTime":req.mission.start_time,"endTime":req.mission.end_time,"folderId":folder_id,"mediaKey":media_key}),
-                )
-                .await?;
+            check_day()?;
+            let media_value = read(
+                req.dji_session.clone(),
+                req.dji_tab_id,
+                json!({"type":"flight-dji-list","startTime":req.mission.start_time,"endTime":req.mission.end_time,"folderId":folder_id,"mediaKey":media_key}),
+            ).await?;
+            media_tab_open = media_value["files"].as_array().is_some_and(|files| !files.is_empty());
             if media_value["matchedStartTime"].as_i64() != Some(req.mission.start_time) {
                 return Err("浏览器插件尚不支持按时间自动匹配，请更新并重新加载插件后重试。".into());
             }
@@ -1032,24 +1073,25 @@ pub async fn collect_flight_report(
         if !req.without_air_data { source(&air.url, false)?; }
         let cached_photos = cache::photos(&cache_root, &req.mission, &media, Utc::now().timestamp_millis());
         let reuse_photos = cached_photos.is_some();
-        if reuse_photos && !req.no_media {
+        if reuse_photos && media_tab_open {
             bridge.request(req.dji_session.clone(), req.dji_tab_id,
-                json!({"type":"flight-dji-list", "mediaKey":media_key(&req), "closeOnly":true})).await?;
+                json!({"type":"flight-dji-list", "mediaKey":media_key(req), "closeOnly":true})).await?;
+            media_tab_open = false;
         }
         let mut photos = cached_photos.unwrap_or_default();
-        let media_key = media_key(&req);
+        let media_key = media_key(req);
         for (index, name) in media.files.iter().enumerate().filter(|_| !reuse_photos) {
+            check_day()?;
             let t = photo_time(name)?;
             if t < req.mission.start_time - 300000 || t > req.mission.end_time + 300000 {
                 return Err("照片不属于本次飞行，已停止采集。".into());
             }
-            let v = bridge
-                .request(
-                    req.dji_session.clone(),
-                    req.dji_tab_id,
-                    json!({"type":"flight-dji-image","name":name,"page":media.file_pages.get(name),"mediaKey":media_key,"closeAfter":index + 1 == media.files.len(),"rootFolderId":media.root_folder_id}),
-                )
-                .await?;
+            let v = read(
+                req.dji_session.clone(),
+                req.dji_tab_id,
+                json!({"type":"flight-dji-image","name":name,"page":media.file_pages.get(name),"mediaKey":media_key,"closeAfter":index + 1 == media.files.len(),"rootFolderId":media.root_folder_id}),
+            ).await?;
+            if index + 1 == media.files.len() { media_tab_open = false; }
             if !same_media_folder(v["url"].as_str().unwrap_or_default(), &media.url) || v["folder"] != media.folder || v["name"] != *name {
                 return Err("采集期间司空页面发生变化，请重试。".into());
             }
@@ -1057,12 +1099,13 @@ pub async fn collect_flight_report(
             photo.validate_presentation(Utc::now().timestamp_millis(), true)?;
             photos.push(photo);
         }
+        check_day()?;
         let data = Collected {
             data_generation: Some(*access),
             evidence: None,
             without_air_data: req.without_air_data,
-            local_event_id: req.local_event_id,
-            mission: req.mission,
+            local_event_id: req.local_event_id.clone(),
+            mission: req.mission.clone(),
             air,
             media,
             photos,
@@ -1074,6 +1117,12 @@ pub async fn collect_flight_report(
             json!({"airReused":reuse_air,"photosReused":reuse_photos,"photoCount":data.photos.len()}));
         Ok(data)
     }.await;
+    if result.is_err() && media_tab_open {
+        // Local validation or midnight can stop the collection between photos.
+        // The close-only command never opens a replacement media page.
+        let _ = bridge.request(req.dji_session.clone(), req.dji_tab_id,
+            json!({"type":"flight-dji-list", "mediaKey":media_key(req), "closeOnly":true})).await;
+    }
     crate::runtime_log::record(
         &app,
         if result.is_ok() { "info" } else { "error" },
@@ -1640,15 +1689,21 @@ fn report_key(mission: &Mission, local_event_id: Option<&str>) -> String {
         )
     }
 }
-fn persist(
+#[cfg(test)]
+fn persist(root: &Path, data: &Collected, charts: &[String; 2], regenerate: bool) -> Result<Summary, String> {
+    persist_flight_report(root, data, charts, regenerate, false)
+}
+fn persist_flight_report(
     root: &Path,
     data: &Collected,
     charts: &[String; 2],
     regenerate: bool,
+    automatic: bool,
 ) -> Result<Summary, String> {
     // Serialize the lookup and commit; normal saves reuse the latest report.
     static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SAVE_LOCK.lock().map_err(|_| "报告保存锁异常，请重试")?;
+    require_report_day(automatic, data.mission.start_time, Utc::now())?;
     let summaries = read_summaries(root)?;
     let existing = summaries.iter().find(|s| {
         s.mission.as_ref().is_some_and(|m| {
@@ -1774,6 +1829,7 @@ fn persist(
             csv.push_str(&row.join(",")); csv.push('\n');
         }
         fs::write(temp.join("air-quality.csv"), csv).map_err(|e| e.to_string())?;
+        require_report_day(automatic, data.mission.start_time, Utc::now())?;
         fs::rename(&temp, &dest).map_err(|e| e.to_string())?;
         Ok(summary)
     })();
@@ -1788,7 +1844,10 @@ pub async fn save_flight_report(
     mut data: Collected,
     charts: [String; 2],
     regenerate: Option<bool>,
+    automatic: Option<bool>,
 ) -> Result<Summary, String> {
+    let automatic = automatic.unwrap_or(false);
+    require_report_day(automatic, data.mission.start_time, Utc::now())?;
     let access = crate::data_reset::access(&app)?;
     crate::data_reset::require_generation(*access, data.data_generation)?;
     crate::runtime_log::record(
@@ -1817,6 +1876,7 @@ pub async fn save_flight_report(
         // came from cache or the preview has been open for a while.
         if let Some(snapshot) = data.evidence.as_mut() {
             if let Some(end) = snapshot.station_day_end() {
+                require_report_day(automatic, data.mission.start_time, Utc::now())?;
                 let (rows, url, synced_at) = crate::monitoring::report_hours(&app, &end).await
                     .map_err(|e| format!("重新读取大气站数据失败：{e}"))?;
                 snapshot.city_hours = rows.into_iter().map(|row| evidence::CityHour {
@@ -1831,11 +1891,12 @@ pub async fn save_flight_report(
             // blocking writer is still committing files.
             let _access = access;
             air_chart::prepare_report_map(&mut data.air)?;
-            persist(
+            persist_flight_report(
                 &root,
                 &data,
                 &charts,
                 regenerate.unwrap_or(false),
+                automatic,
             )
         })
         .await
@@ -1952,6 +2013,18 @@ fn saved_report_path(root: &Path, id: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_collection_and_save_follow_the_beijing_flight_day() {
+        let at = |stamp: &str| DateTime::parse_from_rfc3339(stamp).unwrap().to_utc();
+        let start = at("2026-12-02T00:01:00+08:00").timestamp_millis();
+        let before_midnight = at("2026-12-02T23:59:59+08:00");
+        let midnight = at("2026-12-03T00:00:00+08:00");
+        assert!(require_report_day(true, start, before_midnight).is_ok());
+        assert!(require_report_day(true, start, midnight).is_err());
+        let old = at("2026-11-29T09:03:00+08:00").timestamp_millis();
+        assert!(require_report_day(true, old, before_midnight).is_err());
+        assert!(require_report_day(false, old, before_midnight).is_ok());
+    }
     #[test]
     fn completed_large_sweep_prunes_deleted_tasks() {
         let mut db = crate::monitoring::connect(Path::new(":memory:")).unwrap();
@@ -2125,6 +2198,44 @@ mod tests {
         batch["tasks"] = json!([task]);
         assert!(persist_dji_tasks(&mut db, &batch).is_err());
         assert_eq!(read_dji_tasks(&db).unwrap().len(), 2);
+    }
+    #[test]
+    fn api_only_sync_preserves_descriptions_for_the_same_execution() {
+        let mut db = crate::monitoring::connect(Path::new(":memory:")).unwrap();
+        let mut batch = json!({
+            "url": format!("https://fh.dji.com{PROJECT}#/plan"), "cursor": null,
+            "tasks": [{
+                "taskId": Uuid::new_v4().to_string(), "taskType": "自动任务", "routeName": "东侧航线",
+                "status": "部分执行", "partialReason": "风速过高", "mediaReady": false,
+                "mission": {"missionId": 0, "missionName": "巡查", "startTime": 1000, "endTime": 2000}
+            }]
+        });
+        persist_dji_tasks(&mut db, &batch).unwrap();
+        let receipt = batch["tasks"][0].as_object_mut().unwrap();
+        receipt.remove("taskType");
+        receipt.remove("routeName");
+        receipt.remove("partialReason");
+        receipt.insert("mediaReady".into(), json!(true));
+        let saved = persist_dji_tasks(&mut db, &batch).unwrap();
+        let updated = &saved["tasks"][0];
+        assert_eq!(updated["taskType"], "自动任务");
+        assert_eq!(updated["routeName"], "东侧航线");
+        assert_eq!(updated["partialReason"], "风速过高");
+        assert_eq!(updated["mediaReady"], true);
+
+        batch["tasks"][0]["routeName"] = json!("西侧航线");
+        batch["tasks"][0]["status"] = json!("执行成功");
+        let saved = persist_dji_tasks(&mut db, &batch).unwrap();
+        assert_eq!(saved["tasks"][0]["routeName"], "西侧航线");
+        assert_eq!(saved["tasks"][0]["status"], "执行成功");
+        assert!(saved["tasks"][0]["partialReason"].is_null());
+
+        let new_id = Uuid::new_v4().to_string();
+        batch["tasks"][0]["taskId"] = json!(new_id);
+        let saved = persist_dji_tasks(&mut db, &batch).unwrap();
+        let other = saved["tasks"].as_array().unwrap().iter()
+            .find(|row| row["taskId"] == new_id).unwrap();
+        assert!(other["taskType"].is_null());
     }
     #[test]
     fn dji_sync_commits_cursor_with_records_and_rolls_back_bad_batches() {

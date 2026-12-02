@@ -1,3 +1,4 @@
+import { preparationRetryAt } from '../lib/flightReport';
 import { ManualLaunchButton } from './ManualLaunchButton';
 import { useEffect, useId, useRef, useState } from 'react';
 import { flightDisplay, flightSummary, isCurrentFlightEvent, type FlightEvent, type MonitorView } from '../lib/workspace';
@@ -29,12 +30,14 @@ export function DroneStatus({ data, ready, started, busy, action, onFlight, comp
   const dismissLock = useRef(false);
   const id = useId();
   const event = flightDisplay(data).event;
+  const retryAt = preparationRetryAt(event);
+  const ticking = event?.status === 'countdown' || retryAt !== null;
   useEffect(() => {
-    if (event?.status !== 'countdown') return;
+    if (!ticking) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [event?.id, event?.status, event?.launchAt]);
+  }, [event?.id, ticking, event?.launchAt, retryAt]);
   useEffect(() => { setMoreOpen(false); }, [event?.id, event?.status]);
   useEffect(() => {
     if (!moreOpen) return;
@@ -50,13 +53,13 @@ export function DroneStatus({ data, ready, started, busy, action, onFlight, comp
     return () => { dialogTrigger.current?.focus(); };
   }, [taskDialog]);
 
-  const status = flightSummary(data, started && ready, event?.status === 'countdown' ? now : Date.now());
+  const status = flightSummary(data, started && ready, ticking ? now : Date.now());
   const djiWeatherBlocked = !!event && ['review_pending', 'ready', 'uncertain', 'not_flown'].includes(event.status) && [event.statusCheckError, event.error].some(value => !!value?.includes('司空平台天气阻飞：') && value.includes('；未继续执行'));
   const showStatus = !!status.handledCurrentHour || !!status.needsManualLaunch || (event ? isCurrentFlightEvent(event) || djiWeatherBlocked : status.tone === 'danger' || !!status.needsManualLaunch);
   const preview = !!event && (event.preview || event.source === 'preview');
   const checkable = event && !preview && (['review_pending', 'ready', 'submitted', 'uncertain', 'flying', 'paused', 'flight_error'].includes(event.status) || djiWeatherBlocked);
   const resolvable = event && (['review_pending', 'ready', 'flight_error'].includes(event.status) || (event.status === 'not_flown' && djiWeatherBlocked));
-  const cancelable = event && ['countdown', 'preparing'].includes(event.status);
+  const cancelable = event && (retryAt !== null || ['countdown', 'preparing'].includes(event.status));
   const active = event && !['dismissed', 'canceled', 'completed', 'failed', 'restricted', 'not_flown'].includes(event.status);
   const changed = !!taskDialog && (taskDialog.event.id !== event?.id || event?.status !== taskDialog.event.status);
   const openDialog = () => {

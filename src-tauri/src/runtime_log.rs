@@ -305,7 +305,7 @@ pub fn start(app: &tauri::AppHandle) {
                         "info",
                         "app",
                         "运行配置观测",
-                        json!({"monitoringEnabled":v["enabled"],"executionMode":if v["settings"]["requireManualConfirmation"].as_bool().unwrap_or(true) { "manual" } else { "automatic" },"settings":v["settings"]}),
+                        json!({"monitoringEnabled":v["enabled"],"executionMode":"automatic","settings":v["settings"]}),
                     );
                     let event = &v["flight"]["event"];
                     changed(

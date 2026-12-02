@@ -37,7 +37,7 @@ export function ManualLaunchButton({ data, ready, started, busy, action, classNa
   const restricted = noFlyPeriod(data?.settings, open ? now : Date.now());
   const allowed = weatherPasses(data?.weather);
   const routeMissing = !data?.flight.selectedRoute;
-  const blocked = !data || !ready || !started || busy || active || !!restricted || routeMissing;
+  const blocked = !data || !ready || !started || busy || active || data.flight.manualHourSubmitted || !!restricted || routeMissing;
   const intentChanged = open && retryEventId !== (retry?.id ?? null);
   const confirmBlocked = blocked || intentChanged;
   const reading = triggerReading(data, open ? now : Date.now());
@@ -52,6 +52,7 @@ export function ManualLaunchButton({ data, ready, started, busy, action, classNa
   const blockedReason = !data || !ready || !started ? '浏览器或网站尚未就绪，暂不可执行任务。'
     : routeMissing ? '请先在监测设置中同步并选择默认航线。'
     : restricted ? `禁飞时间 ${restricted.start}–${restricted.end}（北京时间），不执行起飞。`
+    : data.flight.manualHourSubmitted ? '本小时已有起飞请求，请核查原任务。'
     : active ? '已有巡查任务，请先查看当前任务。'
     : intentChanged ? '原任务已变化，请关闭后重新确认。'
     : busy ? '正在处理其他操作，请稍候。' : '';
@@ -75,12 +76,12 @@ export function ManualLaunchButton({ data, ready, started, busy, action, classNa
   const close = () => { if (!lock.current) setOpen(false); };
 
   return <>
-    <button ref={trigger} className={className} disabled={blocked || submitting} title={restricted ? blockedReason : undefined} aria-haspopup={!retry && reading.exceeded ? undefined : 'dialog'} onClick={requestLaunch}>{restricted ? '禁飞时间 · 不执行起飞' : retry ? reading.exceeded ? '核验并重新执行' : '重新发起任务' : '立即执行任务'}</button>
+    <button ref={trigger} className={className} disabled={blocked || submitting} title={blocked ? blockedReason : undefined} aria-haspopup={!retry && reading.exceeded ? undefined : 'dialog'} onClick={requestLaunch}>{restricted ? '禁飞时间 · 不执行起飞' : retry ? reading.exceeded ? '核验并重新执行' : '重新发起任务' : '立即执行任务'}</button>
     {open && <dialog ref={dialog} className="settings-dialog manual-launch-dialog" aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`} onCancel={event => { event.preventDefault(); close(); }}>
       <header className="settings-header"><div><h2 id={`${id}-title`}>{retry ? '确认重新发起任务' : '确认执行任务'}</h2><p id={`${id}-description`}>{retry ? '原任务未发送起飞请求；确认后将创建新的手动任务，保留原失败记录，无需先归档。' : reading.valid ? reading.exceeded ? `当前${triggerLabel}已超标，请核对最新情况后确认。` : '当前已配置指标未超标，仍要立即执行巡查任务吗？' : '当前无有效监测预警判断，请核对数据后确认。'}</p></div></header>
       <div className="manual-launch-body">
         {retry && <p className="notice warning">原任务回执（具体原因需人工核验）：{retry.error || '未获取到具体回执，请先核验设备与平台任务。'}</p>}
-        <section aria-label="当前机场天气"><div className="section-heading"><h3>当前机场天气</h3><span className={`badge ${allowed ? 'success' : 'warning'}`}>{data?.weather?.label ?? '暂无法判断'}</span></div>
+        <section aria-label="最近一次机场天气"><div className="section-heading"><h3>最近一次机场天气</h3><span className={`badge ${allowed ? 'success' : 'warning'}`}>{data?.weather?.label ?? '暂无法判断'}</span></div>
           <p className="manual-launch-weather">{currentWeatherText(sample)} · {number(sample?.forecast?.temperature ?? sample?.temperature)} °C{sample?.forecast ? '（司空预报）' : ''}</p>
           <dl className="manual-launch-metrics"><div><dt>风速</dt><dd>{number(sample?.windSpeed)} m/s</dd></div><div><dt>机场降雨</dt><dd>{rainfallText(sample)}</dd></div><div><dt>预报湿度</dt><dd>{number(sample?.forecast?.humidity)} %</dd></div></dl>
           {!!data?.weather?.reasons.length && <p className="capture-help">{data.weather.reasons.join(' ')}</p>}

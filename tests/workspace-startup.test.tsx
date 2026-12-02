@@ -197,70 +197,18 @@ it('keeps unrelated action failures until dismissed and does not dismiss connect
   expect(current.canDismissError).toBe(false);
 });
 
-it('fetches missing weather immediately after plugin checks pass without retrying on every poll', async () => {
-  state = { ...state, pluginReady: false, started: true };
-  let weather: { current: object | null; refreshing: boolean } = { current: null, refreshing: false };
-  let finish!: () => void;
-  ipc.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_readiness') return state;
-    if (command === 'get_monitoring') return { weather, flight: {} };
-    if (command === 'refresh_weather') return new Promise<void>(resolve => { finish = resolve; });
-    return null;
-  });
-  const requests = () => ipc.invoke.mock.calls.filter(([command]) => command === 'refresh_weather');
-  await mount();
-  expect(requests()).toHaveLength(0);
-  state = { ...state, pluginReady: true };
-  await act(async () => { await current.refresh(); });
-  expect(requests()).toHaveLength(1);
-  expect(current.acting).toBe(false);
-  await tick();
-  expect(requests()).toHaveLength(1);
-  await act(async () => finish());
-  await tick();
-  expect(requests()).toHaveLength(1); // native timer owns retries after a failed read
-  weather = { current: {}, refreshing: false };
-  await tick();
-  expect(requests()).toHaveLength(1);
-  weather = { current: null, refreshing: true };
-  await tick();
-  expect(requests()).toHaveLength(1); // an existing native fetch is enough
-  weather = { current: null, refreshing: false };
-  await tick();
-  expect(requests()).toHaveLength(2);
-  await act(async () => finish());
-});
-
-it('refreshes expired cached weather on focus once, and rearms after recovery', async () => {
+it('leaves weather fetching to flight preparation on startup, polling and focus', async () => {
   state = { ...state, started: true };
-  let weather = { current: { fetchedAt: Date.now() / 1000 }, refreshing: false, level: 'ok' };
-  let finish!: () => void;
+  let weather = { current: null as { fetchedAt: number } | null, refreshing: false, level: 'unknown' };
   ipc.invoke.mockImplementation(async (command: string) => {
     if (command === 'get_readiness') return state;
     if (command === 'get_monitoring') return { weather, flight: {} };
-    if (command === 'refresh_weather') return new Promise<void>(resolve => { finish = resolve; });
     return null;
   });
-  const requests = () => ipc.invoke.mock.calls.filter(([command]) => command === 'refresh_weather');
   await mount();
-  expect(requests()).toHaveLength(0);
-  weather = { ...weather, level: 'unknown', current: { fetchedAt: Date.now() / 1000 - 1801 } };
+  await tick();
+  weather = { ...weather, current: { fetchedAt: Date.now() / 1000 - 1801 } };
   await act(async () => { window.dispatchEvent(new window.Event('focus')); });
-  expect(requests()).toHaveLength(1);
-  expect(current.acting).toBe(false);
   await tick();
-  expect(requests()).toHaveLength(1);
-  await act(async () => finish());
-  await tick();
-  expect(requests()).toHaveLength(1); // Failed recovery leaves retries to the native timer.
-  weather = { ...weather, level: 'unsafe' };
-  await tick();
-  expect(requests()).toHaveLength(1); // A valid unfavorable verdict is not unavailable data.
-  weather = { ...weather, level: 'unknown', refreshing: true };
-  await tick();
-  expect(requests()).toHaveLength(1);
-  weather = { ...weather, refreshing: false };
-  await tick();
-  expect(requests()).toHaveLength(2);
-  await act(async () => finish());
+  expect(ipc.invoke).not.toHaveBeenCalledWith('refresh_weather');
 });

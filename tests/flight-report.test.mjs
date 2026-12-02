@@ -35,8 +35,10 @@ for (const rootFolderId of [undefined, 123]) test(`DJI downloads full-size photo
  const location={origin:'https://fh.dji.com',pathname:'/organization/b9fb201d-b230-433d-a1d5-e47736ca06f0/project/c7ea6bbc-110d-4dc9-ac75-4653ebbbca49',hash:'#/media?page=1&pid=123',href:'https://fh.dji.com/#/media?page=1&pid=123'};
  let inspections=0;
  const inspectPresentation=async()=>{inspections++;return {signature:'stable',annotationCount:2};};
- const sandbox={document,location,URLSearchParams,inspectPresentation,AbortSignal,Blob,Uint8Array,setTimeout:fn=>fn(),fetch:async url=>{requests++;assert.equal(url,'https://media.dji.example/original.jpeg');return{ok:true,blob:async()=>new Blob([new Uint8Array([255,216,255,0])])};},createImageBitmap:async()=>({width:3840,height:2160,close(){}}),FileReader:class{readAsDataURL(){this.result='data:image/jpeg;base64,/9j/AA==';this.onload();}}};
+ const original = new Blob([new Uint8Array([255,216,255,0]), new Uint8Array(12_000_000)]);
+ const sandbox={document,location,URLSearchParams,inspectPresentation,AbortSignal,Blob,Uint8Array,setTimeout:fn=>fn(),fetch:async url=>{requests++;assert.equal(url,'https://media.dji.example/original.jpeg');return{ok:true,blob:async()=>original};},createImageBitmap:async()=>({width:3840,height:2160,close(){}}),FileReader:class{readAsDataURL(){this.result='data:image/jpeg;base64,/9j/AA==';this.onload();}}};
  const result=await vm.runInNewContext(`(${djiReport.toString()})(${JSON.stringify({type:'flight-dji-image',name,rootFolderId})},inspectPresentation)`,sandbox);
+ assert.equal(result.blob,original);assert.equal(result.byteLength,12_000_004);assert.equal(result.mime,'image/jpeg');
  assert.equal(inspections,4);assert.equal(result.capturePlan.annotationCount,2);assert.equal(clicks,1);assert.equal(requests,1);assert.equal(result.kind,'司空原始照片');assert.equal(result.name,name);assert(!JSON.stringify(result).includes('media.dji.example'));
  sandbox.createImageBitmap=async()=>({width:200,height:113,close(){}});
  await assert.rejects(vm.runInNewContext(`(${djiReport.toString()})(${JSON.stringify({type:'flight-dji-image',name,rootFolderId})},inspectPresentation)`,sandbox),/缩略图/);

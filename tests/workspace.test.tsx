@@ -39,19 +39,18 @@ describe('workspace readiness and data truthfulness',()=>{
     data.settings.potassiumThreshold = 1;
     expect(dataQuality(data).label).toBe('K⁺ 超过巡查阈值');
   });
-  it('separates report settings and shows delay only for automatic takeoff',()=>{
+  it('separates report settings and always shows the automatic takeoff delay',()=>{
     const d = dom(<SettingsDialog settings={defaultSettings} onClose={noop} onSaved={async()=>{}}/>);
     expect(d.querySelector('#potassium-threshold')?.getAttribute('value')).toBe('1.0');
     expect(d.querySelector('#pm25-threshold')?.getAttribute('value')).toBe('30');
-    expect(d.querySelector('#takeoff-delay')).toBeNull();
-    const automatic = dom(<SettingsDialog settings={{...defaultSettings,noFlyPeriods:[], requireManualConfirmation:false}} onClose={noop} onSaved={async()=>{}}/>);
+    expect(d.querySelector('#takeoff-delay')).not.toBeNull();
+    const automatic = dom(<SettingsDialog settings={{...defaultSettings,noFlyPeriods:[]}} onClose={noop} onSaved={async()=>{}}/>);
     expect(automatic.querySelector('#takeoff-delay')?.getAttribute('value')).toBe('5');
     expect(d.querySelector('#pm25-threshold')?.closest('fieldset')?.querySelector('legend')?.textContent).toBe('监测阈值');
     expect(d.documentElement.textContent).not.toContain('保存到本机');
     expect(d.documentElement.textContent).not.toContain('暂未开放');
     expect(d.documentElement.textContent).toContain('AI 巡查分析');
-    expect(d.querySelector('input[name="takeoff-execution-mode"][value="manual"]')?.hasAttribute('checked')).toBe(true);
-    expect(d.querySelectorAll('input[name="takeoff-execution-mode"]')).toHaveLength(2);
+    expect(d.querySelectorAll('input[name="takeoff-execution-mode"]')).toHaveLength(0);
     const switches = d.querySelectorAll('.analysis-switches [role="switch"]');
     expect(switches).toHaveLength(6);
     for (const toggle of switches) { expect(toggle.hasAttribute('disabled')).toBe(true); expect(toggle.getAttribute('aria-checked')).toBe(toggle.getAttribute('aria-label') === '火点巡查分析' ? 'true' : 'false'); }
@@ -185,17 +184,13 @@ describe('workspace readiness and data truthfulness',()=>{
     expect(d.querySelector('.task-panel-heading')?.textContent).not.toContain('查看任务');
     expect(d.querySelectorAll('.task-policy-note .text-button')).toHaveLength(0);
   });
-  it('shows the selected execution mode and confirmation rules in the patrol card',()=>{
+  it('shows only the route and trigger rows in the patrol policy table',()=>{
     const data = monitor();
-    data.settings = { ...defaultSettings, noFlyPeriods: [{ start: '05:00', end: '08:00' }], requireManualConfirmation: false, takeoffDelayMinutes: 12 };
-    const automatic = dom(<MonitoringPanel data={data} busy={false} ready started action={action} onPrepare={noop} onFlight={noop}/>);
-    expect(automatic.querySelector('.task-policy-grid')?.textContent).toContain('自动执行');
-    expect(automatic.querySelector('.task-policy-grid')?.textContent).toContain('自动提交');
-    expect(automatic.querySelector('.task-policy-note')?.textContent).toContain('倒计时 12 分钟');
-    expect(automatic.querySelector('.task-policy-grid')?.textContent).toContain('05:00–08:00');
-    const manualOnly = dom(<MonitoringPanel data={data} busy={false} ready started action={action} onPrepare={noop} onFlight={noop}/>);
-    expect(manualOnly.querySelector('.task-policy-grid')?.textContent).toContain('自动执行');
-    expect(manualOnly.querySelector('.task-policy-note')?.textContent).not.toContain('仅产生提醒');
+    data.settings = { ...defaultSettings, noFlyPeriods: [{ start: '05:00', end: '08:00' }], takeoffDelayMinutes: 12 };
+    const d = dom(<MonitoringPanel data={data} busy={false} ready started action={action} onPrepare={noop} onFlight={noop}/>);
+    const rows = d.querySelectorAll('.task-policy-grid [role="rowheader"]');
+    expect(Array.from(rows, row => row.textContent)).toEqual(['航线设置', '触发条件']);
+    expect(d.querySelector('.task-policy-note')?.textContent).toContain('倒计时 12 分钟');
   });
   it('keeps old data warnings visible and never labels unavailable flight data as waiting for threshold',()=>{
     const props={data:monitor(8),busy:false,ready:true,started:true,action,onPrepare:noop};

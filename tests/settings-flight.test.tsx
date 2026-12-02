@@ -25,7 +25,7 @@ beforeEach(async () => {
   ipc.invoke.mockReset().mockResolvedValue(null); onClose.mockClear(); onSaved.mockClear();
 });
 afterEach(async () => { await act(async () => root.unmount()); vi.unstubAllGlobals(); });
-const render = async (_legacyEnabled = false, ready = true) => { await act(async () => root.render(<SettingsDialog settings={{ ...defaultSettings, requireManualConfirmation: false }} flightReady={ready} routes={[{ routeId: 'test-route', name: '现场巡查航线' }]} selectedRoute="现场巡查航线" onClose={onClose} onSaved={onSaved} />)); };
+const render = async (_legacyEnabled = false, ready = true) => { await act(async () => root.render(<SettingsDialog settings={{ ...defaultSettings,  }} flightReady={ready} routes={[{ routeId: 'test-route', name: '现场巡查航线' }]} selectedRoute="现场巡查航线" onClose={onClose} onSaved={onSaved} />)); };
 const submit = async () => { await act(async () => document.querySelector('form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))); };
 
 it('persists the execution strategy without a separate automatic patrol switch', async () => {
@@ -35,18 +35,12 @@ it('persists the execution strategy without a separate automatic patrol switch',
   expect(document.querySelector('[aria-labelledby="automatic-patrol-label"]')).toBeNull();
   expect(onSaved).toHaveBeenCalledOnce(); expect(onClose).toHaveBeenCalledOnce();
 });
-it('shows manual or automatic execution as the only execution choice', async () => {
+it('saves automatic delay without an execution mode switch', async () => {
   await render();
-  expect(document.body.textContent).toContain('自动执行');
-  expect(document.body.textContent).toContain('K⁺ 或 PM2.5 超过阈值后自动创建巡查计划');
-  const choices = [...document.querySelectorAll<HTMLInputElement>('input[name="takeoff-execution-mode"]')];
-  expect(choices).toHaveLength(2);
-  expect(choices.map(choice => choice.value)).toEqual(['manual', 'automatic']);
-  expect(choices[1].checked).toBe(true);
-  await act(async () => { choices[0].click(); });
-  expect(choices[0].checked).toBe(true);
-  expect(document.body.textContent).toContain('由工作人员确认后起飞');
-  expect(document.body.textContent).not.toContain('超标仅提示');
+  expect(document.querySelector('input[name="takeoff-execution-mode"]')).toBeNull();
+  expect(document.querySelector('#takeoff-delay')).not.toBeNull();
+  await submit();
+  expect(ipc.invoke.mock.calls[0][1].settings).not.toHaveProperty('requireManualConfirmation');
 });
 it('does not invoke a legacy patrol switch when saving fails', async () => {
   await render();

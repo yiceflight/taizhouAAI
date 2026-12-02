@@ -26,7 +26,6 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
   const [potassium, setPotassium] = useState(settings.potassiumEnabled === false ? '' : Number.isInteger(settings.potassiumThreshold) ? settings.potassiumThreshold.toFixed(1) : String(settings.potassiumThreshold));
   const [pm25, setPm25] = useState(settings.pm25Enabled === false ? '' : String(settings.pm25Threshold));
   const [delay, setDelay] = useState(String(settings.takeoffDelayMinutes));
-  const [manual, setManual] = useState(settings.requireManualConfirmation);
   const [periods, setPeriods] = useState((settings.noFlyPeriods ?? defaultSettings.noFlyPeriods ?? []).map(period => ({ ...period })));
   const [windRules, setWindRules] = useState<WindRouteRule[]>((settings.windRouteRules ?? []).map(rule => ({ ...rule })));
   const [emailBusy, setEmailBusy] = useState(false);
@@ -79,7 +78,6 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
     setPotassium(defaultSettings.potassiumThreshold.toFixed(1));
     setPm25(String(defaultSettings.pm25Threshold));
     setDelay(String(defaultSettings.takeoffDelayMinutes));
-    setManual(defaultSettings.requireManualConfirmation);
     setPeriods((defaultSettings.noFlyPeriods ?? []).map(period => ({ ...period })));
     setWindRules((defaultSettings.windRouteRules ?? []).map(rule => ({ ...rule })));
     setError('');
@@ -87,14 +85,14 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (lock.current) return;
-    const next: WorkspaceSettings = { potassiumEnabled: !!potassium.trim(), pm25Enabled: !!pm25.trim(), potassiumThreshold: potassium.trim() ? Number(potassium) : settings.potassiumThreshold, pm25Threshold: pm25.trim() ? Number(pm25) : settings.pm25Threshold, takeoffDelayMinutes: manual && (!delay.trim() || !Number.isInteger(Number(delay)) || Number(delay) < 0 || Number(delay) > 1440) ? settings.takeoffDelayMinutes : Number(delay), requireManualConfirmation: manual, noFlyPeriods: periods, windRouteRules: windRules };
+    const next: WorkspaceSettings = { potassiumEnabled: !!potassium.trim(), pm25Enabled: !!pm25.trim(), potassiumThreshold: potassium.trim() ? Number(potassium) : settings.potassiumThreshold, pm25Threshold: pm25.trim() ? Number(pm25) : settings.pm25Threshold, takeoffDelayMinutes: Number(delay), noFlyPeriods: periods, windRouteRules: windRules };
     if (!potassium.trim() && !pm25.trim()) {
       setError("请至少设置一个监测阈值。"); return;
     }
     if ( ![next.potassiumThreshold, next.pm25Threshold].every(value => Number.isFinite(value) && value > 0)) {
       setError('请输入大于 0 的有效浓度阈值。'); return;
     }
-    if (!manual && (!delay.trim() || !Number.isInteger(next.takeoffDelayMinutes) || next.takeoffDelayMinutes < 0 || next.takeoffDelayMinutes > 1440)) {
+    if (!delay.trim() || !Number.isInteger(next.takeoffDelayMinutes) || next.takeoffDelayMinutes < 0 || next.takeoffDelayMinutes > 1440) {
       setError('起飞延迟须为 0 至 1440 之间的整数分钟。'); return;
     }
     if (periods.some(period => !/^([01]\d|2[0-3]):[0-5]\d$/.test(period.start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(period.end) || period.start === period.end)) {
@@ -129,12 +127,8 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
         </div></fieldset>
         <fieldset disabled={busy} className="settings-section"><legend>无人机起飞策略</legend>
           <div className="settings-flight-controls">
-          <div className="settings-radio-row"><div><strong id="manual-confirmation-label">起飞执行方式</strong><p id="manual-confirmation-help">请选择巡查计划的执行方式</p></div><div className="settings-radio-options" role="radiogroup" aria-labelledby="manual-confirmation-label" aria-describedby="manual-confirmation-help">
-            <label className={`settings-radio-option${manual ? ' is-selected' : ''}`}><input type="radio" name="takeoff-execution-mode" value="manual" checked={manual} onChange={() => setManual(true)} /><span className="settings-radio-mark" aria-hidden="true" /><span><strong>手动执行</strong><small>由工作人员确认后起飞</small></span></label>
-            <label className={`settings-radio-option${!manual ? ' is-selected' : ''}`}><input type="radio" name="takeoff-execution-mode" value="automatic" checked={!manual} onChange={() => setManual(false)} /><span className="settings-radio-mark" aria-hidden="true" /><span><strong>自动执行</strong><small>按延迟策略自动起飞</small></span></label>
-          </div></div>
-          {!manual && <div className="settings-delay"><div className="settings-delay-copy"><label htmlFor="takeoff-delay">超标后起飞延迟</label><p id="takeoff-delay-help">K⁺ 或 PM2.5 超标后计时；0 表示不延迟，最多 1440 分钟</p></div><div className="settings-input"><input id="takeoff-delay" type="number" min="0" max="1440" step="1" required aria-describedby="takeoff-delay-help" value={delay} onChange={event => setDelay(event.target.value)} /><span>分钟</span></div></div>}
-          <p className="notice settings-flight-note">K⁺ 或 PM2.5 超过阈值后自动创建巡查计划；{manual ? '由工作人员确认后起飞。' : '等待设定延迟结束后自动起飞。'}</p>
+          <div className="settings-delay"><div className="settings-delay-copy"><label htmlFor="takeoff-delay">超标后起飞延迟</label><p id="takeoff-delay-help">K⁺ 或 PM2.5 超标后计时；0 表示不延迟，最多 1440 分钟</p></div><div className="settings-input"><input id="takeoff-delay" type="number" min="0" max="1440" step="1" required aria-describedby="takeoff-delay-help" value={delay} onChange={event => setDelay(event.target.value)} /><span>分钟</span></div></div>
+          <p className="notice settings-flight-note">K⁺ 或 PM2.5 超过阈值后自动创建巡查计划，等待设定延迟后自动执行。同一来源小时最多提交一次起飞请求。</p>
           </div>
         </fieldset>
         <fieldset disabled={busy} className="settings-section settings-route-section"><legend>巡查航线</legend>

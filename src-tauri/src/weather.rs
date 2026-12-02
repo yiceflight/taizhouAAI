@@ -5,10 +5,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
-use std::time::{Duration, Instant};
 use tauri::Manager;
 
-const REFRESH_SECS: u64 = 300;
 // A newly accepted observation may already be up to two minutes old.
 const MAX_OBSERVATION_AGE: i64 = 1920;
 const MAX_FETCH_AGE: i64 = 1800;
@@ -18,14 +16,12 @@ const DOCK: &str = "AHRXNBN00A029A";
 #[derive(Default)]
 pub struct Weather {
     cache: Mutex<Cache>,
-    fetch_lock: tokio::sync::Mutex<()>,
     refreshing: AtomicBool,
 }
 #[derive(Default)]
 struct Cache {
     sample: Option<Sample>,
     error: Option<String>,
-    attempt: Option<Instant>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +159,9 @@ fn assess(sample: Option<&Sample>, error: Option<&str>, now: i64) -> (&'static s
 pub fn view(app: &tauri::AppHandle) -> View {
     let state = app.state::<Weather>();
     let cache = state.cache.lock().unwrap();
+    cached_view(&cache, state.refreshing.load(Ordering::SeqCst))
+}
+fn cached_view(cache: &Cache, refreshing: bool) -> View {
     let (level, reasons) = assess(
         cache.sample.as_ref(),
         cache.error.as_deref(),
@@ -174,7 +173,7 @@ pub fn view(app: &tauri::AppHandle) -> View {
         latitude: sample.and_then(|s| s.latitude).unwrap_or(32.434676),
         longitude: sample.and_then(|s| s.longitude).unwrap_or(119.929701),
         source: "DJI FlightHub 2".into(),
-        refreshing: state.refreshing.load(Ordering::SeqCst),
+        refreshing,
         allowed: level == "ok",
         level: level.into(),
         label: if level == "unknown" {
@@ -190,12 +189,6 @@ pub fn view(app: &tauri::AppHandle) -> View {
 }
 
 /// DJI hourly forecast direction (where wind comes from), not Dock OSD wind.
-/// A manual override of the weather verdict must not revive a failed/stale read.
-pub fn current_wind_direction(app: &tauri::AppHandle) -> Option<f64> {
-    let state = app.state::<Weather>();
-    let cache = state.cache.lock().unwrap();
-    forecast_wind_direction(&cache, Utc::now().timestamp())
-}
 fn forecast_wind_direction(cache: &Cache, now: i64) -> Option<f64> {
     if cache.error.is_some() {
         return None;
@@ -220,26 +213,8 @@ async fn fetch(app: &tauri::AppHandle) -> Result<Sample, String> {
         .await?;
     parse_response(&raw, Utc::now().timestamp())
 }
-pub async fn refresh(app: &tauri::AppHandle, force: bool) {
+pub async fn fetch_for_flight(app: &tauri::AppHandle) -> (View, Option<f64>) {
     let state = app.state::<Weather>();
-    let requested_at = Instant::now();
-    let _lock = state.fetch_lock.lock().await;
-    {
-        let cache = state.cache.lock().unwrap();
-        // Concurrent manual/automatic requests share the result of the first fetch.
-        if cache.attempt.is_some_and(|t| {
-            t >= requested_at
-                || (!force
-                    && t.elapsed()
-                        < Duration::from_secs(if cache.error.is_some() {
-                            30
-                        } else {
-                            REFRESH_SECS
-                        }))
-        }) {
-            return;
-        }
-    }
     state.refreshing.store(true, Ordering::SeqCst);
     struct Guard<'a>(&'a AtomicBool);
     impl Drop for Guard<'_> {
@@ -254,7 +229,7 @@ pub async fn refresh(app: &tauri::AppHandle, force: bool) {
         "weather",
         "weather.started",
         "开始获取机场天气",
-        json!({"force":force}),
+        json!({}),
     );
     let result = fetch(app).await;
     crate::runtime_log::record(
@@ -277,50 +252,11 @@ pub async fn refresh(app: &tauri::AppHandle, force: bool) {
         },
     );
     let mut cache = state.cache.lock().unwrap();
-    cache.attempt = Some(Instant::now());
-    match result {
-        Ok(sample) => {
-            cache.sample = Some(sample);
-            cache.error = None;
-        }
-        Err(error) => cache.error = Some(error),
-    }
-}
-// Refresh only to select a route. A missing/failed read falls back to the default
-// route; the platform verdict is recorded/displayed, never a local launch gate.
-pub async fn refresh_for_route(app: &tauri::AppHandle) {
-    let recent = {
-        let state = app.state::<Weather>();
-        let cache = state.cache.lock().unwrap();
-        recent_launch_sample(&cache, Utc::now().timestamp())
+    *cache = match result {
+        Ok(sample) => Cache { sample: Some(sample), error: None },
+        Err(error) => Cache { sample: None, error: Some(error) },
     };
-    if !recent {
-        refresh(app, true).await;
-    }
-}
-fn recent_launch_sample(cache: &Cache, now: i64) -> bool {
-    cache.error.is_none()
-        && cache
-            .attempt
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
-        && cache.sample.as_ref().is_some_and(|s| {
-            (0..=15).contains(&(now - s.fetched_at))
-                && (-60..=120).contains(&(now - s.observed_at))
-                && matches!(s.airworthy, Some(1..=3))
-        })
-}
-#[tauri::command]
-pub async fn refresh_weather(app: tauri::AppHandle) {
-    refresh(&app, true).await;
-}
-pub fn start(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            refresh(&app, false).await;
-            // Retry startup/login/bridge failures promptly once Chrome becomes available.
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        }
-    });
+    (cached_view(&cache, false), forecast_wind_direction(&cache, Utc::now().timestamp()))
 }
 
 #[cfg(test)]
@@ -333,7 +269,6 @@ mod tests {
         let mut cache = Cache {
             sample: Some(parse_response(&raw, 10000).unwrap()),
             error: None,
-            attempt: Some(Instant::now()),
         };
         assert_eq!(forecast_wind_direction(&cache, 10000), Some(66.0));
         for verdict in [1, 2, 3] {
@@ -361,26 +296,6 @@ mod tests {
             "latitude":32.434676,"longitude":119.929701,"temperature":22.,"windSpeed":20.,"rainfall":0.,
             "airworthy":1,"label":"适合飞行","items":[{"key":"windSpeed","label":"风速","value":"20 m/s","level":1}],
             "forecast":{"observedAt":now-60,"condition":"晴","temperature":19.,"humidity":80.,"precipitation":0.}})
-    }
-    #[test]
-    fn launch_reuses_only_a_just_validated_receipt_and_never_a_failed_refresh() {
-        let mut cache = Cache {
-            sample: Some(parse_response(&receipt(10000), 10000).unwrap()),
-            error: None,
-            attempt: Some(Instant::now()),
-        };
-        assert!(recent_launch_sample(&cache, 10001));
-        assert!(!recent_launch_sample(&cache, 10016));
-        assert!(!recent_launch_sample(&cache, 11799)); // Display cache cannot bypass launch refresh.
-        assert!(!recent_launch_sample(&cache, 9999));
-        cache.error = Some("component unavailable".into());
-        assert!(!recent_launch_sample(&cache, 10001));
-        cache.error = None;
-        cache.sample.as_mut().unwrap().observed_at = 9879;
-        assert!(!recent_launch_sample(&cache, 10000));
-        cache.sample = Some(parse_response(&receipt(10000), 10000).unwrap());
-        cache.attempt = Some(Instant::now() - Duration::from_secs(16));
-        assert!(!recent_launch_sample(&cache, 10000));
     }
     #[test]
     fn maps_only_platform_verdict_and_never_uses_local_wind_thresholds() {

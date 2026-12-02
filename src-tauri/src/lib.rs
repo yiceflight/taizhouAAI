@@ -69,13 +69,10 @@ async fn refresh_after_resume(app: tauri::AppHandle) {
         "info",
         "app",
         "app.resume_checks_started",
-        "系统恢复后立即检查天气和运行状态",
+        "系统恢复后立即检查运行状态",
         serde_json::json!({}),
     );
 
-    // Refresh weather first so any monitoring sync that follows cannot make a
-    // launch decision from the stale pre-lock receipt.
-    weather::refresh(&app, true).await;
     let readiness_result = readiness::refresh(&app).await;
     if let Err(error) = &readiness_result {
         runtime_log::record(
@@ -101,7 +98,6 @@ async fn refresh_after_resume(app: tauri::AppHandle) {
         }
     }
 
-    let weather_view = weather::view(&app);
     runtime_log::record(
         &app,
         "info",
@@ -109,7 +105,6 @@ async fn refresh_after_resume(app: tauri::AppHandle) {
         "app.resume_checks_finished",
         "系统恢复后的检查完成",
         serde_json::json!({
-            "weather": serde_json::to_value(weather_view).unwrap_or(serde_json::Value::Null),
             "ready": readiness::view(&app).ready,
         }),
     );
@@ -220,7 +215,6 @@ pub fn run() {
             readiness::start(app.handle().clone());
             flight::initialize(app.handle()).map_err(std::io::Error::other)?;
             monitoring::start(app.handle().clone());
-            weather::start(app.handle().clone());
             flight::start(app.handle().clone());
             window_lifecycle::setup_tray(app)
         })
@@ -262,7 +256,6 @@ pub fn run() {
             readiness::check_readiness,
             readiness::start_workspace,
             monitoring::get_monitoring,
-            weather::refresh_weather,
             settings::save_workspace_settings,
             flight::sync_flight_routes,
             flight::set_flight_route,

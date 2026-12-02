@@ -8,7 +8,7 @@ import { MonitoringPanel } from '../src/components/MonitoringPanel';
 import { defaultSettings, flightDisplay, flightSummary, noFlyPeriod, type MonitorView, type FlightEvent } from '../src/lib/workspace';
 const now = Date.now();
 const data = (): MonitorView => ({ enabled:true, syncing:false, lastAttempt:null, lastSuccess:null, error:null, total:0, rows:[], queryThrough:null,
-  settings:{...defaultSettings,noFlyPeriods:[],requireManualConfirmation:false,takeoffDelayMinutes:5},
+  settings:{...defaultSettings,noFlyPeriods:[],takeoffDelayMinutes:5},
   flight:{threshold:1,delayMinutes:5,event:null,selectedRoute:'测试航线'},
   weather:{ location:'test',latitude:0,longitude:0,source:'test',refreshing:false,allowed:true,level:'ok',label:'通过',reasons:[],current:{observedAt:now/1000,fetchedAt:now/1000,temperature:20,weatherCode:0,windSpeed:1,windGusts:2,windDirection:0,precipitation:0} },
 });
@@ -22,7 +22,7 @@ const reading = (d: MonitorView, potassium: number | null, age = 1) => {
 };
 describe('drone task display',()=>{
   it('shows a fresh PM2.5 warning above policy even when a failed task remains', () => {
-    const d = data(); d.settings.requireManualConfirmation = true;
+    const d = data();
     d.rows = [{ time: new Date(now + 7 * 3600000).toISOString().slice(0,19).replace('T',' '), potassium: 0.49, pm25: 31 }];
     d.flight.event = { ...event('failed'), error: '准备失败' };
     const before = JSON.stringify(d);
@@ -182,17 +182,17 @@ describe('drone task display',()=>{
     for (const source of ['manual', 'preview', 'auto', undefined]) {
       d.flight.event={...event('canceled'),source,preview:source==='preview'};
       const summary=flightSummary(d,true,now);
-      if(source==='auto') expect(summary.detail).toContain('该小时不再自动触发');
+      if(source==='auto' || source==='manual') expect(summary.detail).toContain('该小时不再自动触发');
       else expect(summary.detail).not.toContain('该小时不再自动触发');
-      if(source==='manual' || source==='preview') expect(summary.detail).toContain('不影响自动触发');
+      if(source==='preview') expect(summary.detail).toContain('不影响自动触发');
       expect(button(render(d),'立即执行任务')?.hasAttribute('disabled')).toBe(false);
     }
   });
-  it('prompts for manual action in chart red when fresh K+ exceeds the configured threshold',()=>{
-    const d=reading(data(),0.9);d.settings.requireManualConfirmation=true;
+  it('displays the automatic dispatch warning in chart red when fresh K+ exceeds the configured threshold',()=>{
+    const d=reading(data(),0.9);
     const doc=render(d);
     expect(doc.querySelector('.drone-status-danger')).not.toBeNull();
-    expect(doc.documentElement.textContent).toContain('K⁺ 超标 · 需要执行任务');
+    expect(doc.documentElement.textContent).toContain('K⁺ 超标 · 等待巡飞任务');
     expect(doc.documentElement.textContent).toContain('K⁺ 0.9 > 0.4 μg/m³');
     expect(button(doc,'立即执行任务')?.hasAttribute('disabled')).toBe(false);
     expect(button(render(d,false),'立即执行任务')?.hasAttribute('disabled')).toBe(true);
@@ -267,8 +267,7 @@ describe('drone task display',()=>{
     expect(flightSummary(d,true,now+70000).title).toContain('等待起飞检查');
     expect(button(render(d),'取消任务')).toBeDefined();
     expect(button(render(d),'立即执行任务')).toBeUndefined();
-    d.settings.requireManualConfirmation=true;
-    expect(flightSummary(d,true,now).title).toContain('等待准备');
+
   });
   it('permits cancellation during preparation but directs submitted and uncertain tasks to review',()=>{
     const d=data();d.flight.event=event('preparing');
@@ -285,15 +284,28 @@ describe('drone task display',()=>{
     expect(button(render(d),'立即执行任务')?.hasAttribute('disabled')).toBe(false);
   });
   it('keeps submitted and executing tasks tracked and directs users to the relevant platform',()=>{
-    for(const state of ['ready','submitted','uncertain','paused','flight_error','flying'] as const) {
+    for(const state of ['review_pending','ready','submitted','uncertain','paused','flight_error','flying'] as const) {
       const d=data();d.flight.event=event(state);
       const doc=parseHTML(renderToStaticMarkup(<DroneStatus data={d} ready started busy={false} action={async()=>true} onFlight={()=>{}}/>)).document;
       expect(button(doc,'归档提醒')).toBeUndefined();
       expect(button(doc,'暂不执行本次任务')).toBeUndefined();
       expect(button(doc,'重新发起任务')).toBeUndefined();
       const primary=doc.querySelector('.drone-actions > .drone-launch');
-      expect(primary?.textContent).toBe(state==='ready'?'到司空确认起飞 ↗':'到司空核查任务 ↗');
+      expect(primary?.textContent).toBe('到司空核查任务 ↗');
+      if (state === 'ready' || state === 'review_pending') {
+        expect(doc.querySelector('.drone-status-copy')?.textContent).toContain('巡飞计划 · 状态待核查');
+        expect(doc.querySelector('.drone-status-copy')?.textContent).toContain(d.flight.event!.observedAt.slice(0, 16));
+      }
     }
+  });
+  it('shows which exceedance is waiting for the older plan to be verified', () => {
+    const d = data();
+    d.flight.event = { ...event('review_pending'), observedAt: '2026-11-11 13:00:00', sourceHour: '2026-11-11 13:00:00' };
+    d.flight.waitingHour = '2026-12-01 20:00:00';
+    const doc = parseHTML(renderToStaticMarkup(<DroneStatus data={d} ready started busy={false} action={async()=>true} onFlight={()=>{}}/>)).document;
+    const status = doc.querySelector('.drone-status-copy')?.textContent;
+    expect(status).toContain('2026-12-01 20:00 的超标巡查正在等待');
+    expect(status).toContain('核查 2026-11-11 13:00 的计划');
   });
   it('keeps one task link and hides unused actions for an uncertain flight', () => {
     const d = data(); d.flight.event = event('uncertain');

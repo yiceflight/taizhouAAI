@@ -122,7 +122,7 @@ pub fn snapshot(db: &rusqlite::Connection, data: &Collected, review_path: &Path,
             if review.review_method.chars().count() > 500 { return Err("影像判读来源说明过长".into()); }
 
             for p in &data.photos {
-                let (bytes, _) = decode_image(&p.data_url)?;
+                let (bytes, _) = decode_photo(&p.data_url)?;
                 let hash = digest(&bytes);
                 if let Some(r) = review.photos.get(&hash) {
                     if r.location.chars().count() > 200 || r.description.chars().count() > 200 || r.result.chars().count() > 200 { return Err("单张影像判读文字过长".into()); }

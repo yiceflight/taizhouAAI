@@ -106,7 +106,7 @@ mod tests {
         let url = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
         data.air.chart = Some(air_chart::AirChart {
             map: Some(air_chart::AirMap {
-                method: "airins-export-crop-v1".into(), mission_id: 1, source_channel: "ad_9".into(),
+                method: air_chart::PM25_MAP_METHOD.into(), mission_id: 1, source_channel: "ad_9".into(),
                 captured_at: Utc::now().timestamp_millis(), width: 600, height: 400,
                 original_width: 600, original_height: 400,
                 crop: air_chart::MapCrop {x:0,y:0,width:600,height:400}, padding_ratio: 0.1,
@@ -175,5 +175,26 @@ mod tests {
         assert!(air(&dir, &data.mission, now).is_none());
         assert!(photos(&dir, &data.mission, &data.media, now).is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_maps_require_recapture_and_the_existing_word_remains_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let now = Utc::now().timestamp_millis();
+        let mut data = fixture();
+        let charts = [super::super::tests::PNG.into(), super::super::tests::PNG.into()];
+        let saved = persist(root, &data, &charts, false).unwrap();
+        let report_dir = root.join(&saved.id);
+        let word = fs::read(&saved.path).unwrap();
+        for method in ["airins-export-full-v1", "airins-export-crop-v1"] {
+            data.air.chart.as_mut().unwrap().map.as_mut().unwrap().method = method.into();
+            write(root, &data, "air").unwrap();
+            fs::write(report_dir.join("source.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+            assert!(air(root, &data.mission, now).is_none());
+            assert!(air_chart::prepare_report_map(&mut data.air).is_err());
+            assert!(persist(root, &data, &charts, true).is_err());
+            assert_eq!(fs::read(saved_report_path(root, &saved.id).unwrap()).unwrap(), word);
+        }
     }
 }

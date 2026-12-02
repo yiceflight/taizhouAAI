@@ -1,3 +1,5 @@
+pub(crate) mod hourly_log;
+
 use crate::{
     bridge::Bridge,
     monitoring::{database, now, parse, put, setting},
@@ -40,6 +42,8 @@ pub struct Event {
     preview: bool,
     #[serde(default)]
     source: String,
+    #[serde(default)]
+    manual_confirmation: Option<bool>,
     #[serde(default)]
     launch_at: Option<i64>,
     // Automatic attempts for one source hour keep their own receipt. The count
@@ -84,13 +88,6 @@ pub struct WeatherCheck {
     stage: String,
     weather: crate::weather::View,
 }
-fn creation_weather(app: &tauri::AppHandle) -> WeatherCheck {
-    WeatherCheck {
-        checked_at: chrono::Utc::now().timestamp_millis(),
-        stage: "creation".into(),
-        weather: crate::weather::view(app),
-    }
-}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
@@ -105,6 +102,8 @@ pub struct View {
     // The client shows how much automatic recovery is left; it must not
     // hard-code a limit that the scheduler owns.
     attempt_limit: u32,
+    manual_hour_submitted: bool,
+    waiting_hour: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -211,7 +210,7 @@ fn route_configuration_ready(db: &Connection) -> Result<(), String> {
     }
     Ok(())
 }
-fn launch_route(app: &tauri::AppHandle) -> Result<String, String> {
+fn launch_route(app: &tauri::AppHandle, wind_direction: Option<f64>) -> Result<String, String> {
     let db = database(app)?;
     route_configuration_ready(&db)?;
     let settings = crate::settings::read(&db)?;
@@ -219,9 +218,7 @@ fn launch_route(app: &tauri::AppHandle) -> Result<String, String> {
         &settings,
         &read_routes(&db)?,
         selected_route(&db)?,
-        (!settings.wind_route_rules.is_empty())
-            .then(|| crate::weather::current_wind_direction(app))
-            .flatten(),
+        wind_direction,
     )
 }
 fn current(db: &Connection) -> Result<Option<Event>, String> {
@@ -230,23 +227,13 @@ fn current(db: &Connection) -> Result<Option<Event>, String> {
         .transpose()
 }
 fn save(db: &Connection, event: &Event) -> Result<(), String> {
-    put(
-        db,
-        "flight_event",
-        &serde_json::to_string(event).map_err(|e| e.to_string())?,
-    )
+    hourly_log::store(db, "flight_event", event)
 }
 fn delay(db: &Connection) -> Result<u32, String> {
-    let settings = crate::settings::read(db)?;
-    Ok(if settings.require_manual_confirmation {
-        0
-    } else {
-        settings.takeoff_delay_minutes
-    })
+    Ok(crate::settings::read(db)?.takeoff_delay_minutes)
 }
-fn needs_confirmation(db: &Connection, event: &Event) -> Result<bool, String> {
-    Ok(event.preview
-        || (event.source == "auto" && crate::settings::read(db)?.require_manual_confirmation))
+fn needs_confirmation(event: &Event) -> bool {
+    event.preview || event.manual_confirmation == Some(true)
 }
 pub(crate) fn require_clearable(db: &Connection) -> Result<(), String> {
     if current(db)?.is_some_and(|event| {
@@ -268,7 +255,7 @@ fn trackable(event: &Event) -> bool {
         && event.source != "preview"
         && matches!(
             event.status.as_str(),
-            "ready" | "submitted" | "uncertain" | "flying" | "paused" | "flight_error"
+            "review_pending" | "ready" | "submitted" | "uncertain" | "flying" | "paused" | "flight_error"
         )
         || (!event.preview
             && event.source != "preview"
@@ -320,6 +307,8 @@ pub fn view(db: &Connection) -> Result<View, String> {
         selected_route: selected_route(db)?,
         routes_synced_at: setting(db, "flight_routes_synced_at")?.and_then(|value| value.parse().ok()),
         attempt_limit: AUTOMATIC_ATTEMPTS,
+        waiting_hour: setting(db, "flight_waiting_hour")?.filter(|hour| !hour.is_empty()),
+        manual_hour_submitted: submitted_for_hour(db, &manual_binding_hour(db)?)?,
     })
 }
 // Keep receipts and duplicate-flight guards intact. Failed preparation can be
@@ -368,11 +357,7 @@ pub fn clear_task_list(app: tauri::AppHandle, confirmed: bool) -> Result<ClearTa
     )
 }
 fn archive(db: &Connection, event: &Event) -> Result<(), String> {
-    put(
-        db,
-        &format!("flight_history:{}", event.id),
-        &serde_json::to_string(event).map_err(|e| e.to_string())?,
-    )
+    hourly_log::store(db, &format!("flight_history:{}", event.id), event)
 }
 pub(crate) fn reconcile_restriction(
     db: &Connection,
@@ -415,7 +400,59 @@ fn restrict(db: &Connection, event: &mut Event, reason: String) -> Result<(), St
     }
     save(db, event)
 }
+fn submission_hour(event: &Event) -> Option<&str> {
+    if event.preview || event.source == "preview" { return None; }
+    event.source_hour.as_deref().or_else(|| (event.source == "auto").then_some(event.observed_at.as_str()))
+}
+fn submitted_for_hour(db: &Connection, hour: &str) -> Result<bool, String> {
+    Ok(setting(db, &format!("flight_submission:{hour}"))?.is_some())
+}
+fn remember_submission(db: &Connection, event: &Event) -> Result<(), String> {
+    if matches!(event.status.as_str(), "submitting" | "submitted" | "uncertain" | "not_flown" | "flying" | "paused" | "completed" | "flight_error") {
+        if let Some(hour) = submission_hour(event) {
+            db.execute("INSERT OR IGNORE INTO monitor_settings(key,value) VALUES (?,?)", rusqlite::params![format!("flight_submission:{hour}"), event.id]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+fn claim_submission(db: &Connection, event: &mut Event) -> Result<bool, String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if !current(&tx)?.is_some_and(|e| e.id == event.id && e.status == "preparing") { return Ok(false); }
+    if let Some(hour) = submission_hour(event) {
+        if submitted_for_hour(&tx, hour)? {
+            event.status = "canceled".into();
+            event.error = Some("本小时已有起飞请求，已取消重复提交".into());
+            save(&tx, event)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+    }
+    event.manual_confirmation = Some(false);
+    event.status = "submitting".into();
+    save(&tx, event)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+fn migrate_submission_hours(db: &Connection) -> Result<(), String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if setting(&tx, "flight_submissions_imported")?.is_some() { return Ok(()); }
+    {
+        let mut stmt = tx.prepare("SELECT value FROM monitor_settings WHERE key='flight_event' OR key GLOB 'flight_history:*'").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        for row in rows {
+            let event = serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            remember_submission(&tx, &event)?;
+        }
+    }
+    put(&tx, "flight_submissions_imported", "true")?;
+    tx.commit().map_err(|e| e.to_string())
+}
+fn skip_superseded_hour(db: &Connection, hour: &str, reason: &str) -> Result<(), String> {
+    hourly_log::decision(db, hour, "已跳过", reason.into())?;
+    put(db, &format!("flight_superseded:{hour}"), "true")
+}
 fn auto_handled_for_hour(db: &Connection, hour: &str) -> Result<bool, String> {
+    if submitted_for_hour(db, hour)? || setting(db, &format!("flight_superseded:{hour}"))?.is_some() { return Ok(true); }
     if setting(db, &format!("flight_retry_allowed:{hour}"))?.is_some() {
         return Ok(false);
     }
@@ -493,8 +530,35 @@ fn recover(db: &Connection) -> Result<(), String> {
     }
     Ok(())
 }
+// Version migrations run before the scheduler. Keep platform evidence intact:
+// a prepared draft alone proves neither submission nor cancellation.
+fn migrate_dispatch_format(db: &Connection) -> Result<(), String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if setting(&tx, "dispatch_format_v2")?.is_some() { return Ok(()); }
+    tx.execute_batch("UPDATE monitor_settings SET value=json_remove(value, '$.requireManualConfirmation')
+        WHERE key='workspace_settings' AND json_type(value,'$.requireManualConfirmation') IS NOT NULL;
+        UPDATE monitor_settings SET value=json_set(value, '$.status',
+            CASE WHEN json_extract(value,'$.resolvedAt') IS NULL THEN 'review_pending' ELSE 'dismissed' END,
+            '$.launchAt', NULL, '$.retryAt', NULL)
+        WHERE (key='flight_event' OR key GLOB 'flight_history:*' OR key GLOB 'flight_restricted:*')
+            AND json_extract(value,'$.status')='ready'
+            AND COALESCE(json_extract(value,'$.preview'),0)=0
+            AND COALESCE(json_extract(value,'$.source'),'')!='preview';
+        UPDATE hourly_dispositions SET title=replace(replace(title,
+            '已过来源数据有效期，仍无人工确认回执', '来源数据已过期，计划状态待核查'),
+            '待人工确认', '计划状态待核查')
+        WHERE task IS NOT NULL AND (title LIKE '% · 待人工确认%' OR title LIKE '% · 已过来源数据有效期，仍无人工确认回执%');")
+        .map_err(|e| e.to_string())?;
+    put(&tx, "dispatch_format_v2", "true")?;
+    tx.commit().map_err(|e| e.to_string())
+}
 pub fn initialize(app: &tauri::AppHandle) -> Result<(), String> {
-    recover(&database(app)?)
+    let db = database(app)?;
+    migrate_submission_hours(&db)?;
+    hourly_log::import_receipts(&db)?;
+    migrate_dispatch_format(&db)?;
+    recover(&db)?;
+    reconcile_saved_draft(&db)
 }
 fn new_event(time: String, potassium: Option<f64>, preview: bool) -> Event {
     let suffix: String = time
@@ -524,6 +588,7 @@ fn new_event(time: String, potassium: Option<f64>, preview: bool) -> Event {
         preview,
         source: if preview { "preview" } else { "auto" }.into(),
         launch_at: None,
+        manual_confirmation: None,
         attempt: 1,
         retry_at: None,
         retried_event_id: None,
@@ -558,37 +623,62 @@ struct TriggerReading {
     pm25: Option<f64>,
     exceeded: bool,
 }
-fn latest_trigger(
-    db: &Connection,
-    settings: &crate::settings::Settings,
-    at: chrono::NaiveDateTime,
-) -> Result<Option<TriggerReading>, String> {
-    let mut readings = Vec::new();
-    for (field, enabled, threshold) in [
-        ("potassium", settings.potassium_enabled, settings.potassium_threshold),
-        ("pm25", settings.pm25_enabled, settings.pm25_threshold),
-    ] {
-        if !enabled { continue; }
-        let row: Option<(String, f64)> = db.query_row(
-            &format!("SELECT observed_at,{field} FROM hourly_observations WHERE city_code='321200' AND {field} IS NOT NULL ORDER BY observed_at DESC LIMIT 1"), [],
-            |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
-        if let Some((time, value)) = row {
-            let age = at - parse(&time)?;
-            if value.is_finite() && age >= Duration::zero() && age <= Duration::hours(3) {
-                readings.push((time, field, value, value > threshold));
-            }
+fn fresh_readings(db: &Connection, settings: &crate::settings::Settings, at: chrono::NaiveDateTime) -> Result<Vec<TriggerReading>, String> {
+    let mut stmt = db.prepare("SELECT observed_at, CASE WHEN ?3 THEN potassium END, CASE WHEN ?4 THEN pm25 END
+        FROM hourly_observations WHERE city_code='321200' AND observed_at BETWEEN ?1 AND ?2
+        AND ((?3 AND potassium IS NOT NULL) OR (?4 AND pm25 IS NOT NULL)) ORDER BY observed_at DESC").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(rusqlite::params![(at - Duration::hours(3)).format("%Y-%m-%d %H:%M:%S").to_string(), at.format("%Y-%m-%d %H:%M:%S").to_string(), settings.potassium_enabled, settings.pm25_enabled], |r| {
+        let k: Option<f64> = r.get(1)?;
+        let pm25: Option<f64> = r.get(2)?;
+        Ok(TriggerReading { time: r.get(0)?, k, pm25, exceeded: k.is_some_and(|v| v > settings.potassium_threshold) || pm25.is_some_and(|v| v > settings.pm25_threshold) })
+    }).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+fn latest_trigger(db: &Connection, settings: &crate::settings::Settings, at: chrono::NaiveDateTime) -> Result<Option<TriggerReading>, String> {
+    Ok(fresh_readings(db, settings, at)?.into_iter().next())
+}
+// Retire only the local, unsubmitted automatic draft. A platform observation
+// or submission claim moves the task out of this hourly rollover path.
+fn retire_older_draft(tx: &rusqlite::Transaction<'_>, latest: &TriggerReading) -> Result<(), String> {
+    let Some(mut event) = current(tx)?.filter(|e| {
+        e.source == "auto" && !e.preview && matches!(e.status.as_str(), "ready" | "review_pending")
+    }) else { return Ok(()); };
+    let hour = event.source_hour.as_deref().unwrap_or(&event.observed_at);
+    if parse(&latest.time)? <= parse(hour)? || submitted_for_hour(tx, hour)? {
+        return Ok(());
+    }
+    let reason = format!("收到 {} 的有效数据，自动取消上一小时的本地待核查计划", latest.time);
+    skip_superseded_hour(tx, hour, &reason)?;
+    event.status = "canceled".into();
+    event.resolved_at = Some(chrono::Utc::now().timestamp_millis());
+    event.launch_at = None;
+    event.retry_at = None;
+    archive(tx, &event)?;
+    tx.execute("DELETE FROM monitor_settings WHERE key='flight_event'", []).map_err(|e| e.to_string())?;
+    if latest.exceeded && !auto_handled_for_hour(tx, &latest.time)? {
+        put(tx, "flight_waiting_hour", &latest.time)?;
+    }
+    Ok(())
+}
+
+// Also repair a draft left by a previous client when the newer reading was
+// already synchronized. Dispatch still runs through the regular scheduler.
+fn reconcile_saved_draft(db: &Connection) -> Result<(), String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if let Some(reading) = latest_trigger(&tx, &crate::settings::read(&tx)?, now())? {
+        retire_older_draft(&tx, &reading)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+fn assessment(reading: &TriggerReading, settings: &crate::settings::Settings) -> String {
+    let mut values = Vec::new();
+    for (name, value, threshold) in [("K⁺", reading.k, settings.potassium_threshold), ("PM2.5", reading.pm25, settings.pm25_threshold)] {
+        if let Some(value) = value {
+            let comparison = if value > threshold { ">" } else { "≤" };
+            values.push(format!("{name} {value} {comparison} {threshold} μg/m³"));
         }
     }
-    readings.sort_by(|a, b| b.0.cmp(&a.0));
-    let Some(selected) = readings.iter().find(|r| r.3).or_else(|| readings.first()) else {
-        return Ok(None);
-    };
-    Ok(Some(TriggerReading {
-        time: selected.0.clone(),
-        k: readings.iter().find(|r| r.1 == "potassium" && r.0 == selected.0).map(|r| r.2),
-        pm25: readings.iter().find(|r| r.1 == "pm25" && r.0 == selected.0).map(|r| r.2),
-        exceeded: selected.3,
-    }))
+    values.join("、")
 }
 fn observe_with_weather(
     db: &mut Connection,
@@ -597,12 +687,43 @@ fn observe_with_weather(
 ) -> Result<Option<Event>, String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
     let settings = crate::settings::read(&tx)?;
-    // Each configured metric has its own reporting clock. Never let a newer
-    // normal PM2.5 row hide a delayed, still-fresh potassium exceedance.
-    // The task binds to the newest exceeding source hour, not the other
-    // metric's newer normal hour. Normal readings never consume an hour.
-    let Some(reading) = latest_trigger(&tx, &settings, at)? else { return Ok(None); };
-    // Event values belong to the bound hour; do not mislabel mixed-hour data.
+    let readings = fresh_readings(&tx, &settings, at)?;
+    if let Some(reading) = readings.first() {
+        retire_older_draft(&tx, reading)?;
+    }
+    let latest = readings.first().map(|r| r.time.as_str());
+    let waiting = setting(&tx, "flight_waiting_hour")?;
+    if let Some(hour) = waiting.as_deref().filter(|h| !h.is_empty() && Some(*h) != latest) {
+        skip_superseded_hour(&tx, hour, "等待期间已有更新的有效小时或来源数据已过期")?;
+        put(&tx, "flight_waiting_hour", "")?;
+    }
+    let mut candidate = None;
+    for reading in &readings {
+        let key = format!("flight_assessment:{}", reading.time);
+        let snapshot = serde_json::json!([reading.k.map(|v| (v, settings.potassium_threshold)), reading.pm25.map(|v| (v, settings.pm25_threshold))]).to_string();
+        let changed = setting(&tx, &key)?.as_deref() != Some(&snapshot);
+        if changed {
+            put(&tx, &key, &snapshot)?;
+            hourly_log::assessment(&tx, &reading.time, if reading.exceeded { "超标告警" } else { "未触发告警" }, assessment(reading, &settings))?;
+        }
+        if Some(reading.time.as_str()) == latest && (changed || waiting.as_deref() == latest) { candidate = Some(reading); }
+        // A delayed metric can trigger a fresh older hour directly, but a blocked
+        // hour may resume only while it remains the latest valid observation.
+        if changed && reading.exceeded && candidate.is_none() && waiting.as_deref() != Some(&reading.time) {
+            candidate = Some(reading);
+        } else if changed && reading.exceeded && candidate.is_some_and(|r| r.time != reading.time)
+            && waiting.as_deref() != Some(&reading.time) && !auto_handled_for_hour(&tx, &reading.time)? {
+            skip_superseded_hour(&tx, &reading.time, "本轮同时取得更新小时的数据，按最新小时处置")?;
+        }
+    }
+    // A legacy failed overlay receipt explicitly proves submission never started.
+    if candidate.is_none() {
+        if let Some(event) = current(&tx)?.filter(|e| e.status == "failed" && e.source == "auto"
+            && e.manual_confirmation != Some(true) && e.error.as_deref().is_some_and(|s| s.contains("核对面板"))) {
+            candidate = readings.first().filter(|r| r.exceeded && Some(r.time.as_str()) == event.source_hour.as_deref());
+        }
+    }
+    let Some(reading) = candidate else { tx.commit().map_err(|e| e.to_string())?; return Ok(None); };
     let (time, k, pm25) = (reading.time.clone(), reading.k, reading.pm25);
     // Failed means no launch request was sent. All sources, including manual
     // and preview attempts, release their slot on the next valid source hour.
@@ -612,7 +733,7 @@ fn observe_with_weather(
     // never submitted in that case, so a compatible automatic configuration
     // can safely release that same hour once and let the current worker retry.
     if let Some(event) = current(&tx)?.filter(|e| {
-        !settings.require_manual_confirmation
+        e.manual_confirmation != Some(true)
             && e.status == "failed"
             && e.source == "auto"
             && e.source_hour.as_deref() == Some(time.as_str())
@@ -645,13 +766,14 @@ fn observe_with_weather(
     }
     let potassium_exceeded = k.is_some_and(|value| value > settings.potassium_threshold);
     let pm25_exceeded = pm25.is_some_and(|value| value > settings.pm25_threshold);
-    if potassium_exceeded || pm25_exceeded {
+    if (potassium_exceeded || pm25_exceeded) && !submitted_for_hour(&tx, &time)? {
         if let Some(reason) = settings
             .no_fly_reason(parse(&time)?)
             .or_else(|| settings.no_fly_reason(at))
         {
             let key = format!("flight_restricted:{time}");
             if setting(&tx, &key)?.is_none() {
+                put(&tx, "flight_waiting_hour", "")?;
                 let mut record = new_event(time.clone(), k, false);
                 record.pm25 = pm25;
                 if !potassium_exceeded && pm25_exceeded {
@@ -661,11 +783,8 @@ fn observe_with_weather(
                 record.weather_checks.extend(check.clone());
                 record.status = "restricted".into();
                 record.error = Some(reason);
-                put(
-                    &tx,
-                    &key,
-                    &serde_json::to_string(&record).map_err(|e| e.to_string())?,
-                )?;
+                record.manual_confirmation = Some(false);
+                hourly_log::store(&tx, &key, &record)?;
                 if setting(&tx, &format!("flight_handled:{time}"))?.is_none() {
                     put(&tx, &format!("flight_handled:{time}"), &record.id)?;
                 }
@@ -680,27 +799,40 @@ fn observe_with_weather(
         }
     }
     if !potassium_exceeded && !pm25_exceeded {
+        put(&tx, "flight_waiting_hour", "")?;
         put(&tx, "flight_episode", "")?;
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(None);
     }
     // Legacy episode timestamps now suppress only that hour (and older data).
     // Persistent handled-hour receipts remain authoritative across restarts.
-    if setting(&tx, "flight_episode")?.is_some_and(|hour| !hour.is_empty() && hour >= time)
-        || current(&tx)?.is_some_and(|e| !terminal(&e))
-        || auto_handled_for_hour(&tx, &time)?
-    {
-        // Persist the released failure even when settings
-        // prevent a new task; a later sync can reevaluate the latest reading.
+    let active = current(&tx)?.filter(|event| !terminal(event));
+    let episode = setting(&tx, "flight_episode")?.filter(|hour| !hour.is_empty() && *hour >= time);
+    let handled = auto_handled_for_hour(&tx, &time)?;
+    if handled || active.is_some() || episode.is_some() {
+        if !handled && episode.is_none() && latest == Some(time.as_str()) {
+            if let Some(blocker) = active {
+                let detail = format!("上一任务「{}」尚未结束", blocker.name);
+                if waiting.as_deref() != Some(&time) {
+                    hourly_log::decision(&tx, &time, "等待上一任务结束", detail)?;
+                }
+                put(&tx, "flight_waiting_hour", &time)?;
+            }
+        } else {
+            if !handled { skip_superseded_hour(&tx, &time, "已有更新的有效小时或处置记录")?; }
+            if waiting.as_deref() == Some(&time) { put(&tx, "flight_waiting_hour", "")?; }
+        }
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(None);
     }
+    put(&tx, "flight_waiting_hour", "")?;
     let mut event = new_event(time.clone(), k, false);
     event.pm25 = pm25;
     if !potassium_exceeded && pm25_exceeded {
         event.name = event.name.replace("钾离子超标", "PM2.5超标");
     }
     event.source_hour = Some(time.clone());
+    event.manual_confirmation = Some(false);
     event.weather_checks.extend(check);
     event.status = "countdown".into();
     event.launch_at = Some(
@@ -735,8 +867,16 @@ async fn execute(app: &tauri::AppHandle, mut event: Event) -> Result<(), String>
     if prevent_restricted_launch(app, &mut event)? {
         return Ok(());
     }
-    crate::weather::refresh_for_route(app).await;
-    let route = match launch_route(app).and_then(|route| {
+    let (weather, wind_direction) = crate::weather::fetch_for_flight(app).await;
+    event.weather_checks.push(WeatherCheck {
+        checked_at: chrono::Utc::now().timestamp_millis(),
+        stage: "preflight".into(),
+        weather,
+    });
+    if !update_current(app, &event)? || prevent_restricted_launch(app, &mut event)? {
+        return Ok(());
+    }
+    let route = match launch_route(app, wind_direction).and_then(|route| {
         let routes = read_routes(&database(app)?)?;
         if routes.iter().any(|r| r.selection() == route && !r.folder_path.is_empty()) { Ok(route) }
         else { Err("航线缺少文件夹信息，请重新同步航线".into()) }
@@ -752,8 +892,8 @@ async fn execute(app: &tauri::AppHandle, mut event: Event) -> Result<(), String>
         .ok_or("航线已变化，请重新同步并选择")?;
     if route_detail.folder_path.is_empty() { return Err("航线缺少文件夹信息，请重新同步航线".into()); }
     event.route = Some(route.clone());
-    update_current(app, &event)?;
-    let auto_submit = !needs_confirmation(&database(app)?, &event)?;
+    if !update_current(app, &event)? { return Ok(()); }
+    let auto_submit = !needs_confirmation(&event);
     let preparation = app
         .state::<Bridge>()
         .prepare_flight(&event.id, &event.name, &route_detail, auto_submit)
@@ -775,8 +915,9 @@ async fn execute(app: &tauri::AppHandle, mut event: Event) -> Result<(), String>
         fail(app, &mut event, error.clone(), true)?;
         return Err(error);
     }
-    if !auto_submit || needs_confirmation(&database(app)?, &event)? {
-        event.status = "ready".into();
+    if !auto_submit {
+        event.manual_confirmation = Some(true);
+        event.status = if event.preview { "ready" } else { "review_pending" }.into();
         update_current(app, &event)?;
         return Ok(());
     }
@@ -806,13 +947,13 @@ async fn execute(app: &tauri::AppHandle, mut event: Event) -> Result<(), String>
             restrict(&db, &mut event, reason)?;
             return Ok(());
         }
-        if needs_confirmation(&db, &event)? {
-            event.status = "ready".into();
+        if needs_confirmation(&event) {
+            event.manual_confirmation = Some(true);
+            event.status = if event.preview { "ready" } else { "review_pending" }.into();
             save(&db, &event)?;
             return Ok(());
         }
-        event.status = "submitting".into();
-        save(&db, &event)?;
+        if !claim_submission(&db, &mut event)? { return Ok(()); }
     }
     let result = app
         .state::<Bridge>()
@@ -877,6 +1018,14 @@ fn prevent_restricted_launch(app: &tauri::AppHandle, event: &mut Event) -> Resul
 pub async fn after_sync(app: &tauri::AppHandle) -> Result<(), String> {
     let _access = crate::data_reset::access(&app)?;
     if let Err(error) = crate::readiness::require_flight(app) {
+        let state = app.state::<Flight>();
+        let _gate = state.gate.lock().unwrap();
+        let db = database(app)?;
+        reconcile_saved_draft(&db)?;
+        let settings = crate::settings::read(&db)?;
+        if let Some(reading) = latest_trigger(&db, &settings, now())? {
+            hourly_log::decision(&db, &reading.time, "运行条件未就绪，本轮跳过评估", error.clone())?;
+        }
         crate::runtime_log::record(
             app,
             "warning",
@@ -887,15 +1036,9 @@ pub async fn after_sync(app: &tauri::AppHandle) -> Result<(), String> {
         );
         return Ok(());
     }
-    crate::weather::refresh(app, false).await;
-    let check = creation_weather(app);
     let state = app.state::<Flight>();
     let _gate = state.gate.lock().unwrap();
-    let event = observe_with_weather(
-        &mut database(app)?,
-        now(),
-        Some(check),
-    )?;
+    let event = observe_with_weather(&mut database(app)?, now(), None)?;
     crate::runtime_log::record(
         app,
         "info",
@@ -928,8 +1071,7 @@ fn claim_due(db: &Connection, at: i64, started_at: i64) -> Result<Option<Event>,
     // Only automatic tasks are affected: a manual task is never armed by this
     // process alone, so its countdown may legitimately predate the start.
     if event.launch_at.is_some_and(|deadline| deadline < started_at) {
-        let settings = crate::settings::read(db)?;
-        if event.source == "auto" && !event.preview && automatic_retry_allowed(&settings, &event) {
+        if event.source == "auto" && !event.preview && automatic_retry_allowed(&event) {
             event.launch_at = None;
             event.retry_at = Some(at);
             event.error = Some("客户端在起飞倒计时期间关闭或更新，已改为重新核对后执行。".into());
@@ -950,8 +1092,8 @@ fn claim_due(db: &Connection, at: i64, started_at: i64) -> Result<Option<Event>,
         restrict(db, &mut event, reason)?;
         return Ok(None);
     }
-    // Switching to manual confirmation also releases an existing delay.
-    if !needs_confirmation(db, &event)? && event.launch_at.is_none_or(|deadline| deadline > at) {
+    // New automatic tasks use the delay captured when the event was created.
+    if !needs_confirmation(&event) && event.launch_at.is_none_or(|deadline| deadline > at) {
         return Ok(None);
     }
     event.status = "preparing".into();
@@ -972,10 +1114,10 @@ const RETRY_DELAY_MS: i64 = 90_000;
 // A page that only needs to load is worth re-checking sooner than a failed
 // preparation, and it does not consume the bounded attempt count.
 const TRANSIENT_RETRY_MS: i64 = 60_000;
-fn automatic_retry_allowed(settings: &crate::settings::Settings, event: &Event) -> bool {
+fn automatic_retry_allowed(event: &Event) -> bool {
     event.source == "auto"
         && !event.preview
-        && !settings.require_manual_confirmation
+        && event.manual_confirmation != Some(true)
         && event.source_hour.is_some()
         && event.attempt < AUTOMATIC_ATTEMPTS
 }
@@ -1003,11 +1145,11 @@ fn claim_retry(
     let waiting = crate::readiness::transient_reason(
         event.error.as_deref().unwrap_or_default(),
     );
-    if !automatic_retry_allowed(&settings, &event)
+    if !automatic_retry_allowed(&event)
         && !(waiting
             && event.source == "auto"
             && !event.preview
-            && !settings.require_manual_confirmation)
+            && event.manual_confirmation != Some(true))
     {
         // A config change during the delay must not launch on the old intent.
         if event.retry_at.is_some() {
@@ -1034,9 +1176,10 @@ fn claim_retry(
     // the first one in the platform list.
     retry.name = event.name.clone();
     retry.source_hour = event.source_hour.clone();
+    retry.manual_confirmation = Some(false);
     retry.attempt = event.attempt + 1;
     retry.retried_event_id = Some(event.id.clone());
-    retry.weather_checks.extend(event.weather_checks.iter().cloned());
+    retry.weather_checks.extend(event.weather_checks.iter().filter(|check| check.stage != "preflight").cloned());
     retry.weather_override_confirmed_at = event.weather_override_confirmed_at;
     retry.status = "preparing".into();
     // Releasing the failed receipt, archiving it and installing the retry are
@@ -1057,7 +1200,14 @@ async fn tick(app: &tauri::AppHandle) -> Result<(), String> {
     let _busy = Busy(state.busy.clone());
     let pending = {
         let _gate = state.gate.lock().unwrap();
-        claim_due(&database(app)?, chrono::Utc::now().timestamp_millis(), *STARTED_AT)?
+        let mut db = database(app)?;
+        if setting(&db, "flight_waiting_hour")?.is_some_and(|h| !h.is_empty())
+            && current(&db)?.as_ref().is_none_or(terminal)
+            && app.state::<crate::readiness::Readiness>().started.load(Ordering::SeqCst)
+            && setting(&db, "enabled")?.as_deref() != Some("false") && crate::readiness::require_flight(app).is_ok() {
+            observe_with_weather(&mut db, now(), None)?;
+        }
+        claim_due(&db, chrono::Utc::now().timestamp_millis(), *STARTED_AT)?
     };
     if let Some(mut event) = pending {
         // Waiting for a page to load is not a flight failure, so the log must
@@ -1134,8 +1284,7 @@ fn fail(
     event.launch_at = None;
     event.retry_at = None;
     let mut receipt = message;
-    let settings = crate::settings::read(&db)?;
-    let retrying = retryable && automatic_retry_allowed(&settings, event);
+    let retrying = retryable && automatic_retry_allowed(event);
     if retrying {
         // Saying whether another attempt exists is the difference between
         // waiting a minute and sending the operator to the drone.
@@ -1189,7 +1338,7 @@ fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Res
         "待执行" => {
             if matches!(
                 event.status.as_str(),
-                "ready" | "uncertain" | "flight_error" | "not_flown"
+                "review_pending" | "ready" | "uncertain" | "flight_error" | "not_flown"
             ) {
                 event.status = "submitted".into();
                 event.error = None;
@@ -1318,7 +1467,7 @@ fn record_check_error(db: &Connection, id: &str, name: &str, message: &str) -> R
         return Ok(());
     }
     event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
-    if matches!(event.status.as_str(), "ready" | "uncertain") && is_confirmed_weather_block(message)
+    if matches!(event.status.as_str(), "review_pending" | "ready" | "uncertain") && is_confirmed_weather_block(message)
     {
         return record_weather_block(db, &mut event, message);
     }
@@ -1464,7 +1613,7 @@ pub fn start(app: tauri::AppHandle) {
                 );
                 last_error = error;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
         }
     });
 }
@@ -1479,7 +1628,13 @@ fn cancel(db: &Connection, id: &str) -> Result<(), String> {
     event.status = "canceled".into();
     event.launch_at = None;
     event.error = None;
-    save(db, &event)
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if let Some(hour) = submission_hour(&event) {
+        tx.execute("INSERT OR IGNORE INTO monitor_settings(key,value) VALUES (?,?)", rusqlite::params![format!("flight_handled:{hour}"), event.id]).map_err(|e| e.to_string())?;
+        if setting(&tx, "flight_waiting_hour")?.as_deref() == Some(hour) { put(&tx, "flight_waiting_hour", "")?; }
+    }
+    save(&tx, &event)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 #[tauri::command]
 pub fn cancel_flight(app: tauri::AppHandle, event_id: String) -> Result<(), String> {
@@ -1542,7 +1697,7 @@ fn close_reviewed(
     if event.id != id || event.status != expected_status {
         return Err("任务状态已变化，请刷新后重新核查。".into());
     }
-    if !matches!(event.status.as_str(), "failed" | "ready" | "flight_error")
+    if !matches!(event.status.as_str(), "failed" | "review_pending" | "ready" | "flight_error")
         && !(event.status == "not_flown" && trackable(&event))
     {
         return Err("当前任务不能结束处理，请继续核查司空状态。".into());
@@ -1593,6 +1748,10 @@ fn begin_manual_request(
         None,
     )
 }
+fn manual_binding_hour(db: &Connection) -> Result<String, String> {
+    Ok(db.query_row("SELECT observed_at FROM hourly_observations WHERE city_code='321200' AND (potassium IS NOT NULL OR pm25 IS NOT NULL) ORDER BY observed_at DESC LIMIT 1",
+        [], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_else(|| now().format("%Y-%m-%d %H:00:00").to_string()))
+}
 fn begin_manual_with_weather(
     db: &Connection,
     preview: bool,
@@ -1622,10 +1781,9 @@ fn begin_manual_with_weather(
     // A manual (re)launch supersedes any scheduled automatic retry.
     event.attempt = 0;
     event.retry_at = None;
-    event.source_hour = tx.query_row(
-        "SELECT observed_at FROM hourly_observations WHERE city_code='321200' AND (potassium IS NOT NULL OR pm25 IS NOT NULL) ORDER BY observed_at DESC LIMIT 1",
-        [], |row| row.get(0),
-    ).optional().map_err(|e| e.to_string())?;
+    let hour = manual_binding_hour(&tx)?;
+    if !preview && submitted_for_hour(&tx, &hour)? { return Err("本小时已有起飞请求，请核查原任务".into()); }
+    event.source_hour = Some(hour);
     event.weather_checks.extend(check);
     if !preview {
         event.source = "manual".into();
@@ -1660,7 +1818,6 @@ async fn begin(
         return Err("巡飞任务正在处理，请稍候。".into());
     }
     let busy = Busy(state.busy.clone());
-    crate::weather::refresh(&app, true).await;
     let event = {
         let _gate = state.gate.lock().unwrap();
         database(&app).and_then(|db| {
@@ -1669,7 +1826,7 @@ async fn begin(
                 preview,
                 retry_event_id.as_deref(),
                 weather_override_confirmed,
-                Some(creation_weather(&app)),
+                None,
             )
         })
     };
@@ -1737,6 +1894,50 @@ pub async fn open_prepared_flight(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dispatch_migration_is_atomic_and_preserves_receipts_and_preview_plans() {
+        let db = db();
+        let hour = "2026-11-11 13:00:00";
+        let mut active = new_event(hour.into(), Some(1.2), false);
+        active.status = "ready".into();
+        active.source_hour = Some(hour.into());
+        active.error = Some("平台原始回执".into());
+        save(&db, &active).unwrap();
+        put(&db, &format!("flight_handled:{hour}"), &active.id).unwrap();
+        let mut closed = active.clone();
+        closed.id = "closed".into();
+        closed.resolved_at = Some(123);
+        archive(&db, &closed).unwrap();
+        let mut preview = new_event(hour.into(), None, true);
+        preview.status = "ready".into();
+        archive(&db, &preview).unwrap();
+        let history = |id: &str| -> Event { serde_json::from_str(&setting(&db, &format!("flight_history:{id}")).unwrap().unwrap()).unwrap() };
+        let log_count = || db.query_row("SELECT count(*) FROM hourly_dispositions", [], |r| r.get::<_, usize>(0)).unwrap();
+        let before = log_count();
+        db.execute_batch("CREATE TRIGGER reject_migration BEFORE INSERT ON monitor_settings WHEN NEW.key='dispatch_format_v2' BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+        assert!(migrate_dispatch_format(&db).is_err());
+        assert_eq!(current(&db).unwrap().unwrap().status, "ready");
+        assert!(setting(&db, "workspace_settings").unwrap().unwrap().contains("requireManualConfirmation"));
+        db.execute_batch("DROP TRIGGER reject_migration").unwrap();
+        for _ in 0..2 { migrate_dispatch_format(&db).unwrap(); }
+        assert_eq!(log_count(), before);
+        let migrated = current(&db).unwrap().unwrap();
+        assert_eq!(migrated.status, "review_pending");
+        assert_eq!(migrated.id, active.id);
+        assert_eq!(migrated.error, active.error);
+        assert_eq!(migrated.source_hour, active.source_hour);
+        assert!(trackable(&migrated));
+        assert!(claim_due(&db, 999999999, 0).unwrap().is_none());
+        assert!(!submitted_for_hour(&db, hour).unwrap());
+        assert!(auto_handled_for_hour(&db, hour).unwrap());
+        assert_eq!(history(&closed.id).status, "dismissed");
+        assert_eq!(history(&closed.id).resolved_at, Some(123));
+        assert_eq!(history(&preview.id).status, "ready");
+        assert!(!setting(&db, "workspace_settings").unwrap().unwrap().contains("requireManualConfirmation"));
+        apply_observation(&db, &active.id, &active.name, "待执行").unwrap();
+        assert_eq!(current(&db).unwrap().unwrap().status, "submitted");
+        assert!(submitted_for_hour(&db, hour).unwrap());
+    }
     #[test]
     fn manual_binds_latest_valid_source_hour() {
         let db = db();
@@ -2295,6 +2496,69 @@ mod tests {
         assert!(observe(&mut db, t, true).unwrap().is_none());
     }
     #[test]
+    fn waiting_hour_merges_arrivals_and_dispatches_once_when_the_slot_releases() {
+        let mut db = db();
+        let previous = "2026-09-22 14:00:00";
+        let hour = "2026-09-22 15:00:00";
+        let at = parse(hour).unwrap();
+        let mut old = new_event(previous.into(), Some(2.), false);
+        old.source = "manual".into();
+        old.status = "ready".into();
+        save(&db, &old).unwrap();
+        reading_pm25(&db, hour, Some(72.));
+        assert!(observe(&mut db, at, true).unwrap().is_none());
+        let count = |db: &Connection| db.query_row("SELECT count(*) FROM hourly_dispositions WHERE hour=?", [hour], |r| r.get::<_, i64>(0)).unwrap();
+        let first = count(&db);
+        assert_eq!(setting(&db, "flight_waiting_hour").unwrap().as_deref(), Some(hour));
+        db.execute("UPDATE hourly_observations SET potassium=0 WHERE observed_at=?", [hour]).unwrap();
+        for _ in 0..2 { assert!(observe(&mut db, at, true).unwrap().is_none()); }
+        assert_eq!(count(&db), first);
+        let basis: String = db.query_row("SELECT detail FROM hourly_dispositions WHERE hour=? AND subject='assessment'", [hour], |r| r.get(0)).unwrap();
+        assert!(basis.contains("K⁺ 0") && basis.contains("PM2.5 72"));
+        close_reviewed(&db, &old.id, "ready", true).unwrap();
+        let next = observe(&mut db, at, true).unwrap().unwrap();
+        assert_eq!(next.source_hour.as_deref(), Some(hour));
+        assert!(observe(&mut db, at, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn newer_normal_hour_closes_waiting_alert_without_replaying_it() {
+        let mut db = db();
+        let hour = "2026-09-22 15:00:00";
+        let next = "2026-09-22 16:00:00";
+        let mut old = new_event("2026-09-22 14:00:00".into(), Some(2.), false);
+        old.source = "manual".into();
+        old.status = "ready".into();
+        save(&db, &old).unwrap();
+        reading_pm25(&db, hour, Some(72.));
+        observe(&mut db, parse(hour).unwrap(), true).unwrap();
+        close_reviewed(&db, &old.id, "ready", true).unwrap();
+        reading(&db, next, Some(0.));
+        assert!(observe(&mut db, parse(next).unwrap(), true).unwrap().is_none());
+        assert_eq!(setting(&db, "flight_waiting_hour").unwrap().as_deref(), Some(""));
+        db.execute("UPDATE hourly_observations SET potassium=2 WHERE observed_at=?", [hour]).unwrap();
+        assert!(observe(&mut db, parse(next).unwrap(), true).unwrap().is_none());
+        assert!(current(&db).unwrap().is_none());
+    }
+
+    #[test]
+    fn manual_and_auto_share_a_durable_claim_even_without_a_submission_receipt() {
+        let mut db = db();
+        let hour = "2026-09-22 15:00:00";
+        reading_pm25(&db, hour, Some(72.));
+        let mut manual = begin_manual(&db, false).unwrap();
+        assert!(claim_submission(&db, &mut manual).unwrap());
+        assert!(!claim_submission(&db, &mut manual).unwrap());
+        recover(&db).unwrap();
+        assert_eq!(current(&db).unwrap().unwrap().status, "uncertain");
+        assert!(submitted_for_hour(&db, hour).unwrap());
+        apply_observation(&db, &manual.id, &manual.name, "执行成功").unwrap();
+        assert!(begin_manual(&db, false).is_err());
+        assert!(observe(&mut db, parse(hour).unwrap(), true).unwrap().is_none());
+        assert!(view(&db).unwrap().manual_hour_submitted);
+    }
+
+    #[test]
     fn delayed_potassium_triggers_after_normal_newer_pm25() {
         for same_hour in [true, false] {
             let mut db = db();
@@ -2566,7 +2830,7 @@ mod tests {
         assert!(current(&db).unwrap().is_none());
         let preview = begin_manual_request(&db, true, None, false).unwrap();
         assert!(preview.preview);
-        assert!(needs_confirmation(&db, &preview).unwrap());
+        assert!(needs_confirmation(&preview));
     }
     #[test]
     fn forbidden_observation_is_recorded_without_overwriting_an_unresolved_flight() {
@@ -2752,6 +3016,7 @@ mod tests {
         let mut failed = retryable_failure(&mut manual);
         configure(&manual, 0.5, 5, true);
         failed.attempt = 1;
+        failed.manual_confirmation = Some(true);
         save(&manual, &failed).unwrap();
         assert!(claim_due(&manual, at, 0).unwrap().is_none());
     }
@@ -2817,12 +3082,44 @@ mod tests {
         }
     }
     #[test]
+    fn new_valid_hour_retires_unsubmitted_automatic_drafts_even_after_prior_assessment() {
+        let old_hour = "2026-11-11 13:00:00";
+        let new_hour = "2026-12-01 20:00:00";
+        for status in ["ready", "review_pending"] {
+            for value in [0.0, 73.0] {
+                let mut db = db();
+                let mut old = new_event(old_hour.into(), None, false);
+                old.status = status.into();
+                old.status_check_error = Some("司空列表未识别到该任务状态".into());
+                save(&db, &old).unwrap();
+                reading_pm25(&db, old_hour, Some(73.0));
+                observe(&mut db, parse(old_hour).unwrap(), true).unwrap();
+                assert_eq!(current(&db).unwrap().unwrap().id, old.id);
+                reading_pm25(&db, new_hour, Some(value));
+                let at = parse(new_hour).unwrap();
+                let reading = latest_trigger(&db, &crate::settings::read(&db).unwrap(), at).unwrap().unwrap();
+                let tx = db.transaction().unwrap();
+                retire_older_draft(&tx, &reading).unwrap();
+                tx.commit().unwrap();
+                assert!(current(&db).unwrap().is_none());
+                let archived: Event = serde_json::from_str(&setting(&db, &format!("flight_history:{}", old.id)).unwrap().unwrap()).unwrap();
+                assert_eq!(archived.status, "canceled");
+                assert_eq!(archived.status_check_error, old.status_check_error);
+                assert!(auto_handled_for_hour(&db, old_hour).unwrap());
+                let next = observe(&mut db, at, true).unwrap();
+                assert_eq!(next.as_ref().and_then(|e| e.source_hour.as_deref()), (value == 73.0).then_some(new_hour));
+                assert!(observe(&mut db, at, true).unwrap().is_none());
+            }
+        }
+    }
+    #[test]
     fn new_hour_does_not_replace_active_or_uncertain_tasks_of_any_source() {
         for source in ["auto", "manual", "preview"] {
             for status in [
                 "countdown",
                 "preparing",
                 "ready",
+                "review_pending",
                 "submitting",
                 "submitted",
                 "uncertain",
@@ -2830,6 +3127,7 @@ mod tests {
                 "paused",
                 "flight_error",
             ] {
+                if source == "auto" && matches!(status, "ready" | "review_pending") { continue; }
                 let mut db = db();
                 let mut event = failed_automatic(&mut db);
                 event.source = source.into();
@@ -2970,7 +3268,6 @@ mod tests {
         let mut db = crate::monitoring::connect(&path).unwrap();
         let mut settings = crate::settings::Settings::default();
         settings.no_fly_periods.clear();
-        settings.require_manual_confirmation = false;
         put(
             &db,
             "workspace_settings",
@@ -3060,7 +3357,7 @@ mod tests {
         assert!(terminal(&current(&db).unwrap().unwrap()));
     }
     #[test]
-    fn manual_and_preview_cancellation_do_not_consume_automatic_episode() {
+    fn canceling_real_tasks_suppresses_later_automatic_dispatch_but_preview_does_not() {
         for preview in [false, true] {
             let mut db = db();
             let t = parse("2026-09-22 10:00:00").unwrap();
@@ -3073,12 +3370,9 @@ mod tests {
             cancel(&db, &manual.id).unwrap();
             recover(&db).unwrap();
             assert!(setting(&db, "flight_episode").unwrap().is_none());
-            assert!(setting(&db, &format!("flight_handled:{time}"))
-                .unwrap()
-                .is_none());
-            let automatic = observe(&mut db, t, true).unwrap().unwrap();
-            assert_eq!(automatic.source, "auto");
-            assert_ne!(automatic.id, manual.id);
+            let next = observe(&mut db, t, true).unwrap();
+            assert_eq!(next.is_some(), preview);
+            assert!(setting(&db, &format!("flight_handled:{time}")).unwrap().is_some());
         }
     }
     #[test]
@@ -3161,37 +3455,54 @@ mod tests {
         let mut claimed = claim_due(&db, due, 0).unwrap().unwrap();
         assert_eq!(claimed.status, "preparing");
         assert!(claim_due(&db, due, 0).unwrap().is_none());
-        assert!(!needs_confirmation(&db, &claimed).unwrap());
+        assert!(!needs_confirmation(&claimed));
         configure(&db, 2.5, 1440, true);
-        assert!(needs_confirmation(&db, &claimed).unwrap());
+        assert!(!needs_confirmation(&claimed));
         claimed.source = "manual".into();
-        assert!(!needs_confirmation(&db, &claimed).unwrap());
+        assert!(!needs_confirmation(&claimed));
         claimed.preview = true;
-        assert!(needs_confirmation(&db, &claimed).unwrap());
+        assert!(needs_confirmation(&claimed));
         claimed.status = "submitting".into();
         save(&db, &claimed).unwrap();
         assert!(cancel(&db, &claimed.id).is_err());
     }
     #[test]
-    fn manual_confirmation_skips_delay_and_releases_existing_countdown() {
+    fn upgrading_manual_confirmation_installation_automatically_claims_only_new_task() {
         let mut db = db();
-        configure(&db, 1.0, 1440, true);
-        let t = parse("2026-09-22 10:00:00").unwrap();
-        let now = (t - Duration::hours(8)).and_utc().timestamp_millis();
-        reading(&db, "2026-09-22 09:00:00", Some(2.));
-        let event = observe(&mut db, t, true).unwrap().unwrap();
-        assert_eq!(event.launch_at, Some(now));
-        assert_eq!(view(&db).unwrap().delay_minutes, 0);
-        let claimed = claim_due(&db, now, 0).unwrap().unwrap();
-        assert!(needs_confirmation(&db, &claimed).unwrap());
-        let mut pending = claimed;
-        pending.status = "countdown".into();
-        pending.launch_at = Some(now + 300000);
-        save(&db, &pending).unwrap();
-        configure(&db, 1.0, 5, false);
-        assert!(claim_due(&db, now, 0).unwrap().is_none());
         configure(&db, 1.0, 5, true);
-        assert!(claim_due(&db, now, 0).unwrap().is_some());
+        migrate_dispatch_format(&db).unwrap();
+        let hour = "2026-09-22 10:00:00";
+        reading(&db, hour, Some(2.0));
+        let scheduled = observe(&mut db, parse(hour).unwrap(), true).unwrap().unwrap();
+        let due = scheduled.launch_at.unwrap();
+        assert_eq!(scheduled.manual_confirmation, Some(false));
+        assert!(claim_due(&db, due - 1, 0).unwrap().is_none());
+        let mut prepared = claim_due(&db, due, 0).unwrap().unwrap();
+        assert!(!needs_confirmation(&prepared));
+        assert!(claim_submission(&db, &mut prepared).unwrap());
+        assert!(!claim_submission(&db, &mut prepared).unwrap());
+        assert!(submitted_for_hour(&db, hour).unwrap());
+    }
+
+    #[test]
+    fn legacy_confirmation_setting_cannot_shorten_delay_or_submit_a_ready_draft() {
+        let mut db = db();
+        configure(&db, 1.0, 5, true);
+        let hour = "2026-09-22 10:00:00";
+        let t = parse(hour).unwrap();
+        let now = (t - Duration::hours(8)).and_utc().timestamp_millis();
+        reading(&db, hour, Some(2.));
+        let mut event = observe(&mut db, t, true).unwrap().unwrap();
+        assert_eq!(event.launch_at, Some(now + 300000));
+        assert_eq!(view(&db).unwrap().delay_minutes, 5);
+        assert!(!needs_confirmation(&event));
+        assert!(claim_due(&db, now, 0).unwrap().is_none());
+        event.status = "ready".into();
+        event.manual_confirmation = None; // Older records predate the per-task snapshot.
+        save(&db, &event).unwrap();
+        recover(&db).unwrap();
+        assert!(claim_due(&db, now + 600000, 0).unwrap().is_none());
+        assert_eq!(current(&db).unwrap().unwrap().status, "ready");
     }
     #[test]
     fn restart_never_replays_a_deadline_or_an_ambiguous_submission() {
@@ -3550,8 +3861,8 @@ mod tests {
         let saved: Event = serde_json::from_str(&setting(&db, &format!("flight_history:{}",event.id)).unwrap().unwrap()).unwrap();
         assert_eq!(saved.status, "flight_error");
         assert!(saved.error.unwrap().contains("操作员终止任务"));
-        assert_eq!(setting(&db, "flight_episode").unwrap().unwrap(), event.observed_at);
-        assert!(begin_manual(&db, false).is_ok());
+        assert_eq!(setting(&db, "flight_episode").unwrap(), event.source_hour);
+        assert!(begin_manual(&db, false).is_err());
     }
 
     #[test]
@@ -3609,6 +3920,8 @@ mod tests {
         let mut event = begin_manual(&db, false).unwrap();
         event.status = "completed".into();
         save(&db, &event).unwrap();
+        assert!(begin_manual(&db, false).is_err());
+        reading(&db, "2026-10-11 11:00:00", Some(0.2));
         begin_manual(&db, false).unwrap();
         assert!(
             setting(&db, &format!("flight_history:{}", event.id))

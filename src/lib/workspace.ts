@@ -13,11 +13,12 @@ export type NoFlyPeriod = { start: string; end: string };
 // Legacy input only; route selection now depends on whether wind rules exist.
 export type RouteSelectionMode = 'fixed' | 'wind';
 export type WindRouteRule = { startDegrees: number; endDegrees: number; route: string };
-export type WorkspaceSettings = { potassiumEnabled?: boolean; pm25Enabled?: boolean; potassiumThreshold: number; pm25Threshold: number; takeoffDelayMinutes: number; requireManualConfirmation: boolean; noFlyPeriods?: NoFlyPeriod[]; routeSelectionMode?: RouteSelectionMode; windRouteRules?: WindRouteRule[] };
+export type WorkspaceSettings = { potassiumEnabled?: boolean; pm25Enabled?: boolean; potassiumThreshold: number; pm25Threshold: number; takeoffDelayMinutes: number; noFlyPeriods?: NoFlyPeriod[]; routeSelectionMode?: RouteSelectionMode; windRouteRules?: WindRouteRule[] };
 export type FlightRoute = { routeId: string; name: string; updateTime?: number; folderPath?: { id: string; name: string }[] };
-export const defaultSettings: WorkspaceSettings = { potassiumThreshold: 1.0, pm25Threshold: 30, takeoffDelayMinutes: 5, requireManualConfirmation: true, noFlyPeriods: [{ start: '05:00', end: '08:00' }], windRouteRules: [] };
-export type FlightEvent = { id: string; observedAt: string; sourceHour?: string | null; potassium: number | null; pm25?: number | null; route?: string | null; name: string; status: 'countdown' | 'preparing' | 'ready' | 'submitting' | 'submitted' | 'uncertain' | 'flying' | 'paused' | 'completed' | 'flight_error' | 'failed' | 'not_flown' | 'restricted' | 'canceled' | 'dismissed'; error: string | null; preview: boolean; source?: string; launchAt?: number | null; statusCheckError?: string | null; statusCheckedAt?: number | null; weatherOverrideConfirmedAt?: number | null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
-export type MonitorView = { weather?: WeatherView; enabled: boolean; syncing: boolean; lastAttempt: string | null; lastSuccess: string | null; error: string | null; total: number; rows: HourRow[]; queryThrough: string | null; settings: WorkspaceSettings; flight: { threshold: number; delayMinutes?: number; event: FlightEvent | null; records?: FlightEvent[]; tasksClearedAt?: number | null; routes?: FlightRoute[]; selectedRoute?: string; routesSyncedAt?: number | null } };
+export const defaultSettings: WorkspaceSettings = { potassiumThreshold: 1.0, pm25Threshold: 30, takeoffDelayMinutes: 5, noFlyPeriods: [{ start: '05:00', end: '08:00' }], windRouteRules: [] };
+export type FlightEvent = { id: string; observedAt: string; sourceHour?: string | null; potassium: number | null; pm25?: number | null; route?: string | null; name: string; status: 'countdown' | 'preparing' | 'review_pending' | 'ready' | 'submitting' | 'submitted' | 'uncertain' | 'flying' | 'paused' | 'completed' | 'flight_error' | 'failed' | 'not_flown' | 'restricted' | 'canceled' | 'dismissed'; error: string | null; preview: boolean; source?: string; launchAt?: number | null; statusCheckError?: string | null; statusCheckedAt?: number | null; weatherOverrideConfirmedAt?: number | null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
+export type HourDisposition = { assessment?: boolean; sync: boolean; at: number | null; task: string | null; title: string; detail: string };
+export type MonitorView = { dispositions?: Record<string, HourDisposition[]>; weather?: WeatherView; enabled: boolean; syncing: boolean; lastAttempt: string | null; lastSuccess: string | null; error: string | null; total: number; rows: HourRow[]; queryThrough: string | null; settings: WorkspaceSettings; flight: { waitingHour?: string | null; manualHourSubmitted?: boolean; threshold: number; delayMinutes?: number; event: FlightEvent | null; records?: FlightEvent[]; tasksClearedAt?: number | null; routes?: FlightRoute[]; selectedRoute?: string; routesSyncedAt?: number | null } };
 export const siteLabels: Record<SiteHealth['state'], string> = { blocked: '等待插件', unchecked: '待验证', not_open: '待打开', ready: '已验证', login_required: '需登录', forbidden: '无访问权限', page_required: '需打开业务页', error: '检测异常' };
 export const hourTime = (value: string) => new Date(value.replace(' ', 'T') + '+08:00').getTime();
 export function noFlyPeriod(settings: WorkspaceSettings | undefined, now = Date.now()): NoFlyPeriod | undefined {
@@ -43,7 +44,7 @@ export function flightDisplay(data: MonitorView | null, now = Date.now()) {
 }
 // Only a pending or ongoing execution belongs in the overview's current status.
 export function isCurrentFlightEvent(event: FlightEvent | null | undefined) {
-  return !!event && ['countdown', 'preparing', 'ready', 'submitting', 'submitted', 'uncertain', 'flying', 'paused'].includes(event.status);
+  return !!event && ['countdown', 'preparing', 'review_pending', 'ready', 'submitting', 'submitted', 'uncertain', 'flying', 'paused'].includes(event.status);
 }
 export function latestValidRow(data: MonitorView | null, field?: 'potassium' | 'pm25') {
   return data?.rows.find(row => {
@@ -94,7 +95,7 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
         const seconds = Math.max(0, Math.ceil(((event.launchAt ?? now) - now) / 1000));
         const time = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
         const trigger = [event.potassium != null ? `K⁺ ${event.potassium} μg/m³` : '', event.pm25 != null ? `PM2.5 ${event.pm25} μg/m³` : ''].filter(Boolean).join('、');
-        return { title: data.settings?.requireManualConfirmation ? '巡飞计划 · 等待准备' : seconds > 0 ? `无人机 · ${time} 后起飞` : '无人机 · 等待起飞检查', detail: `${trigger || '监测指标'} 超标 · 可取消本次任务`, tone: 'danger' };
+        return { title: seconds > 0 ? `无人机 · ${time} 后起飞` : '无人机 · 等待起飞检查', detail: `${trigger || '监测指标'} 超标 · 可取消本次任务`, tone: 'danger' };
       }
       case 'preparing': return { title: event.preview ? '正在演练填写' : '无人机 · 正在准备起飞', detail: '正在填写巡飞计划 · 提交前可取消', tone: event.source === 'auto' && !event.preview ? 'danger' : 'warning' };
       case 'submitting': return { title: '无人机 · 正在提交起飞请求', detail: '请勿重复操作 · 等待司空回执', tone: 'warning' };
@@ -104,7 +105,17 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
       case 'flight_error': return { title: '无人机 · 执飞异常', detail: event.error || '请到司空核查飞行记录', tone: 'warning' };
       case 'uncertain': return { title: '无人机 · 起飞结果待核查', detail: event.error || event.statusCheckError || '请到司空核查 · 不会自动重试', tone: 'warning' };
       case 'not_flown': return { title: '无人机 · 司空天气阻飞', detail: event.error || event.statusCheckError || '请到司空页面核查阻飞原因', tone: 'warning' };
-      case 'ready': return { title: event.preview ? '填写演练 · 已就绪' : event.statusCheckError?.startsWith('司空平台天气阻飞：') ? '无人机 · 司空天气阻飞' : '巡飞计划 · 待人工确认', detail: event.preview ? '仅演练填写 · 不会提交起飞请求' : event.statusCheckError?.startsWith('司空平台天气阻飞：') ? event.statusCheckError : '请到司空核对计划并确认起飞', tone: event.source === 'auto' && !event.preview ? 'danger' : 'warning' };
+      case 'review_pending':
+      case 'ready': {
+        if (event.preview || event.source === 'preview') return { title: '填写演练 · 已就绪', detail: '仅演练填写 · 不会提交起飞请求', tone: 'warning' };
+        if (event.statusCheckError?.startsWith('司空平台天气阻飞：')) return { title: '无人机 · 司空天气阻飞', detail: event.statusCheckError, tone: 'warning' };
+        const hour = (event.sourceHour || event.observedAt).slice(0, 16);
+        if (data.flight.waitingHour) {
+          const waiting = data.flight.waitingHour.slice(0, 16);
+          return { title: '超标巡查 · 等待上一任务核查', detail: `${waiting} 的超标巡查正在等待。请到司空核查 ${hour} 的计划；确认已结束或取消后，可在「更多」中结束任务。`, tone: 'warning' };
+        }
+        return { title: '巡飞计划 · 状态待核查', detail: hour + ' 的计划仍待核查。请到司空查看原任务状态。', tone: 'warning' };
+      }
       case 'failed': {
         const reading = triggerReading(data, now);
         if (reading.exceeded && !noFlyPeriod(data.settings, now)) {
@@ -120,7 +131,7 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
   if (event?.status === 'completed') return { title: '无人机 · 巡飞已结束', detail: '请核对监测数据与照片，再生成报告', tone: 'ready' };
   if (event?.status === 'canceled') {
     if (event.preview || event.source === 'preview') return { title: '填写演练 · 已取消', detail: '取消演练不影响自动触发', tone: 'muted' };
-    if (event.source === 'manual') return { title: '手动任务已取消', detail: '本次取消不影响自动触发 · 可立即执行任务', tone: 'muted' };
+    if (event.source === 'manual') return { title: '手动任务已取消', detail: '该小时不再自动触发 · 可立即执行任务', tone: 'muted' };
     return { title: '无人机 · 任务已取消', detail: event.source === 'auto' ? '该小时不再自动触发 · 新小时重新判断' : '可立即执行任务', tone: 'muted' };
   }
   const { potassium, pm25, triggerHour, valid, potassiumExceeded, pm25Exceeded, exceeded, potassiumThreshold, pm25Threshold } = triggerReading(data, now);
@@ -145,12 +156,11 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
       return { title: `${metric} 超标 · 等待新小时数据`, detail: '本小时已记录，不自动补飞 · 可手动执行任务', tone: 'warning', needsManualLaunch: true };
     }
     const details = [potassiumExceeded && potassium!.potassium != null ? `K⁺ ${potassium!.potassium} > ${potassiumThreshold} μg/m³` : '', pm25Exceeded && pm25!.pm25 != null ? `PM2.5 ${pm25!.pm25} > ${pm25Threshold} μg/m³` : ''].filter(Boolean).join('；');
-    const detail = details;
-    const needsManualLaunch = data.settings.requireManualConfirmation;
-    const next = !ready ? '请先完成工作准备' : needsManualLaunch ? '请手动执行巡查任务' : '等待自动巡飞调度';
     const metric = potassiumExceeded && pm25Exceeded ? 'K⁺、PM2.5' : potassiumExceeded ? 'K⁺' : 'PM2.5';
-    return { title: needsManualLaunch ? `${metric} 超标 · 需要执行任务` : `${metric} 超标 · 等待巡飞任务`, detail: `${detail} · ${next}`, tone: 'danger', needsManualLaunch };
+    const next = !ready ? '请先完成工作准备' : '等待自动巡飞调度';
+    return { title: `${metric} 超标 · 等待巡飞任务`, detail: [details, next].filter(Boolean).join(' · '), tone: 'danger' };
+
   }
   if (!ready) return { title: '无人机 · 等待浏览器与网站就绪', detail: '完成工作准备后可发起巡飞', tone: 'muted' };
-  return { title: '无人机 · 待命', detail: !valid ? '巡飞 · 等待有效 K⁺/PM2.5 数据' : data.settings?.requireManualConfirmation ? '超标后填写计划，待工作人员确认' : `超标 ${data.settings?.takeoffDelayMinutes ?? 5} 分钟后自动起飞`, tone: 'ready' };
+  return { title: '无人机 · 待命', detail: !valid ? '巡飞 · 等待有效 K⁺/PM2.5 数据' : `超标 ${data.settings?.takeoffDelayMinutes ?? 5} 分钟后自动起飞`, tone: 'ready' };
 }

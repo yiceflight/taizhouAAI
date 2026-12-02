@@ -256,6 +256,17 @@ function wakeFixture(extra = {}) {
   }};
   return {chrome,tabs,activations,stages,timing:{now:()=>elapsed,pause:async ms=>{elapsed+=ms;},progress:async stage=>{stages.push(stage);}}};
 }
+test('automatic probes refresh an existing business page before reading, once per cooldown', async () => {
+  for (const url of [map, dji, air]) {
+    const f = wakeFixture({ url, active: true });
+    const calls = [];
+    const timing = { ...f.timing, refreshFirst: true, reloadPage: async () => { calls.push('reload'); } };
+    const read = async () => { calls.push('read'); return { state: 'ready' }; };
+    await captureHealth(f.chrome, read, 1, timing);
+    await captureHealth(f.chrome, read, 1, timing);
+    assert.deepEqual(calls, ['reload', 'read', 'read']);
+  }
+});
 test('discarded and frozen health pages wake before reading and restore the previous tab', async () => {
   for (const flag of ['discarded','frozen']) {
     const f=wakeFixture({[flag]:true}); let reads=0;

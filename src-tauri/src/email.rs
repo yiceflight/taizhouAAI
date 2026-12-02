@@ -1,4 +1,4 @@
-//! Aliyun SMTP delivery; private build defaults and per-install JSON settings.
+//! Aliyun SMTP delivery; per-install JSON settings.
 use chrono::{FixedOffset, TimeZone};
 use lettre::{
     message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart},
@@ -33,8 +33,6 @@ fn validate_mail_size(size: usize) -> Result<(), String> {
     }
     Ok(())
 }
-// Generated from an ignored private build file; never expose this value to the frontend.
-const DEFAULT_PASSWORD: &str = include!(concat!(env!("OUT_DIR"), "/email-default-password.rs"));
 static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -61,7 +59,7 @@ impl Default for StoredEmailSettings {
             recipients: Vec::new(),
             recipient: String::new(),
             username: DEFAULT_USERNAME.into(),
-            password: DEFAULT_PASSWORD.into(),
+            password: String::new(),
         }
     }
 }
@@ -553,6 +551,7 @@ mod tests {
         let initial = load_settings(&path).unwrap();
         assert!(initial.recipients.is_empty());
         assert_eq!(initial.username, DEFAULT_USERNAME);
+        assert!(!initial.public().configured);
         persist_settings(&path, &dummy_config()).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded.recipients, ["first@example.com"]);
@@ -563,6 +562,7 @@ mod tests {
         assert_eq!(load_settings(&path).unwrap().recipients, ["second@example.com"]);
         clear_settings(&path).unwrap();
         assert!(!path.exists());
+        assert!(!load_settings(&path).unwrap().public().configured);
         clear_settings(&path).unwrap();
         assert!(load_settings(&path).unwrap().recipients.is_empty());
     }

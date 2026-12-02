@@ -183,10 +183,15 @@ test('report media tabs are owned per task and closed after collection', async (
       remove: async key => (Array.isArray(key) ? key : [key]).forEach(k => delete stored[k]),
     } },
   };
-  const context = { chrome, Date, setTimeout, Promise };
+  const refreshed = [];
+  const context = { chrome, Date, setTimeout, Promise, reloadForRead: async (_chrome, tab) => refreshed.push(tab.id) };
   const api = vm.runInNewContext(`${source.slice(start, end)};({reportTabFor,closeReportTab})`, context);
-  const first = await api.reportTabFor({ mediaKey: 'task-a' });
-  const same = await api.reportTabFor({ mediaKey: 'task-a' });
+  const first = await api.reportTabFor({ type: 'flight-dji-list', mediaKey: 'task-a' });
+  const same = await api.reportTabFor({ type: 'flight-dji-image', mediaKey: 'task-a' });
+  assert.deepEqual(refreshed, []);
+  await api.reportTabFor({ type: 'flight-dji-list', mediaKey: 'task-a' });
+  await api.reportTabFor({ type: 'flight-dji-image', mediaKey: 'task-a' });
+  assert.deepEqual(refreshed, [first.tab.id]);
   const second = await api.reportTabFor({ mediaKey: 'task-b' });
   assert.equal(first.tab.id, same.tab.id);
   assert.notEqual(first.tab.id, second.tab.id);

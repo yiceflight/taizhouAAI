@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { dataQuality, defaultSettings, flightDisplay, hourTime, isCurrentFlightEvent, triggerReading, type WorkspaceSettings, type HourRow, type MonitorView } from '../lib/workspace';
+import { dataQuality, defaultSettings, flightDisplay, hourTime, isCurrentFlightEvent, triggerReading, type WorkspaceSettings, type HourDisposition, type HourRow, type MonitorView } from '../lib/workspace';
 import { DroneStatus } from './DroneStatus';
 import { windDirectionForRule } from '../lib/windDirections';
 const format = (value: number | null | undefined) => value == null ? '暂无数据' : value.toLocaleString('zh-CN', { maximumFractionDigits: 4 });
@@ -133,6 +133,23 @@ function MonitoringChart({ rows, settings }: { rows: HourRow[]; settings: Worksp
   </div>;
 }
 
+const dispositionTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
+function DispositionCell({ row, entries }: { row: HourRow; entries?: HourDisposition[] }) {
+  const recent = entries && [...entries].reverse();
+  const latest = recent?.find(entry => !entry.sync && !entry.assessment)
+    ?? recent?.find(entry => entry.assessment) ?? recent?.[0];
+  if (!entries || !latest) return <td className="hour-disposition empty">{row.potassium == null && row.pm25 == null ? '数据缺测 · 暂无处置记录' : '暂无处置记录'}</td>;
+  return <td className="hour-disposition"><details>
+    <summary>{latest.title}<small>{entries.length} 条记录</small></summary>
+    <ol aria-label={row.time.slice(0, 16) + ' 处置日志（北京时间）'}>{entries.map((entry, index) => <li key={index}>
+      <small>{entry.at == null ? '历史回执 · 时间未记录' : dispositionTime.format(entry.at) + '（北京时间）'}{entry.task && ' · ' + entry.task}</small>
+      <div>{entry.title}</div>{entry.detail && <p>{entry.detail}</p>}
+    </li>)}</ol>
+  </details></td>;
+}
+
 type Props = { data: MonitorView | null; busy: boolean; ready: boolean; flightReady?: boolean; started: boolean; action: (command: string, args?: Record<string, unknown>) => Promise<boolean>; onPrepare: () => void; onFlight: () => void; onSettings?: () => void; };
 function RefreshIcon({ spinning = false }: { spinning?: boolean }) {
   return <svg className={`refresh-icon${spinning ? ' is-spinning' : ''}`} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -159,15 +176,6 @@ export function MonitoringPanel({ data, busy, ready, flightReady = ready, starte
   const { event: plan } = flightDisplay(data);
   const pending = isCurrentFlightEvent(plan);
   const syncRange = range === 'today' ? 'today' : String(range);
-  const manualConfirmation = settings.requireManualConfirmation;
-  const noFlyPeriods = settings.noFlyPeriods ?? [];
-  const noFlySummary = noFlyPeriods.length
-    ? noFlyPeriods.map(period => `${period.start}–${period.end}`).join('、')
-    : '未设置禁飞时段';
-  const executionValue = manualConfirmation ? '手动执行' : '自动执行';
-  const executionDetail = manualConfirmation
-    ? '计划填写完成后，由工作人员确认起飞'
-    : `任务生成后倒计时 ${settings.takeoffDelayMinutes} 分钟，再填写计划；核对 30 秒后自动提交`;
   const windRules = settings.windRouteRules ?? [];
   const hasWindRules = windRules.length > 0;
   const defaultRoute = data?.flight.selectedRoute;
@@ -212,39 +220,24 @@ export function MonitoringPanel({ data, busy, ready, flightReady = ready, starte
             </details>}
           </div>
         </div>
-        <div className={`task-policy-row ${manualConfirmation ? 'is-warning' : 'is-active'}`} role="row">
-          <span className="task-policy-key" role="rowheader">起飞执行方式</span>
-          <strong className="task-policy-value" role="cell">{executionValue}</strong>
-          <small className="task-policy-detail" role="cell">{executionDetail}</small>
-        </div>
         <div className="task-policy-row" role="row">
           <span className="task-policy-key" role="rowheader">触发条件</span>
           <strong className="task-policy-value" role="cell">{[settings.potassiumEnabled !== false ? `K⁺ > ${format(settings.potassiumThreshold)}` : '', settings.pm25Enabled !== false ? `PM2.5 > ${format(settings.pm25Threshold)}` : ''].filter(Boolean).join(' 或 ')} μg/m³</strong>
-          <small className="task-policy-detail" role="cell">已配置指标分别取最新有效数据，任一项超标后填写巡查计划；后到数据会重新判断</small>
-        </div>
-        <div className="task-policy-row" role="row">
-          <span className="task-policy-key" role="rowheader">天气用途</span>
-          <strong className="task-policy-value" role="cell">记录天气与风向选线</strong>
-          <small className="task-policy-detail" role="cell">是否允许起飞由大疆后台决定</small>
-        </div>
-        <div className="task-policy-row" role="row">
-          <span className="task-policy-key" role="rowheader">禁飞时段</span>
-          <strong className="task-policy-value" role="cell">{noFlySummary}</strong>
-          <small className="task-policy-detail" role="cell">禁飞时段内仅记录，不发起起飞</small>
+          <small className="task-policy-detail" role="cell">同一小时的指标首次到达时判断，同时到达只判断一次；任一项超标可触发巡查</small>
         </div>
       </div>
-      <div className="task-policy-note"><span aria-hidden="true">i</span><p>{manualConfirmation ? '执行流程：已配置指标任一项超过阈值 → 填写巡查计划 → 工作人员确认 → 执行起飞。' : `执行流程：同步数据并生成超标任务 → 倒计时 ${settings.takeoffDelayMinutes} 分钟 → 填写巡查计划 → 核对 30 秒 → 自动提交起飞请求。`} 天气用于任务记录和风向选线，是否允许起飞由大疆后台决定；禁飞时段不提交起飞请求。</p></div>
+      <div className="task-policy-note"><span aria-hidden="true">i</span><p>{`执行流程：同步数据并生成超标任务 → 倒计时 ${settings.takeoffDelayMinutes} 分钟 → 填写巡查计划 → 核对 30 秒 → 自动提交起飞请求。`} 天气用于任务记录和风向选线，是否允许起飞由大疆后台决定；禁飞时段不提交起飞请求。</p></div>
       {pending && plan && <div className="task-details-copy"><p>{plan.name} · {plan.observedAt.slice(0, 16)}（北京时间）</p>{plan.sourceHour && <p>绑定小时数据：{plan.sourceHour.slice(0, 16)}（北京时间）</p>}
         {plan.status === 'uncertain' && plan.error && <details><summary>查看原始回执</summary><p>{plan.error}</p></details>}
       </div>}
-      {pending && plan && !plan.preview && ['ready', 'submitted', 'uncertain', 'flying', 'paused'].includes(plan.status) && <div className="task-details-copy" role="status">
+      {pending && plan && !plan.preview && ['review_pending', 'ready', 'submitted', 'uncertain', 'flying', 'paused'].includes(plan.status) && <div className="task-details-copy" role="status">
         {plan.statusCheckedAt ? <p>最近核查：{new Date(plan.statusCheckedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {plan.statusCheckError ? '核查未完成' : plan.status === 'uncertain' ? '已读取司空任务，起飞结果仍待核查' : '已更新任务状态'}</p> : <p>尚未取得司空状态核查结果。</p>}
         {plan.statusCheckError && <p>司空核查：{plan.statusCheckError}</p>}
         {plan.status === 'uncertain' && <p>手动刷新后，若司空仍未识别到任务状态，将保留历史记录并恢复起飞入口；再次起飞前请核对平台任务。</p>}
       </div>}
     </section>
     <section className="data-card"><div className="chart-toolbar"><h3>小时变化趋势</h3><div className="button-row"><RangePicker value={range} onChange={setRange} /><div className="view-switcher-buttons" role="group" aria-label="数据展示方式"><button className={viewMode === 'chart' ? 'active' : ''} aria-pressed={viewMode === 'chart'} onClick={() => setViewMode('chart')}>图表</button><button className={viewMode === 'table' ? 'active' : ''} aria-pressed={viewMode === 'table'} onClick={() => setViewMode('table')}>表格</button></div></div></div>
-    {!rows.length ? <div className="empty-state"><h3>暂无数据</h3><p>环境就绪后将自动读取首批数据。</p><button className="secondary-button" onClick={onPrepare}>重新检查环境</button></div> : viewMode === 'chart' ? <MonitoringChart rows={rows} settings={settings} /> : <div className="hourly-table-wrap"><table className="hourly-table"><thead><tr><th>数据时间</th><th>K⁺（μg/m³）</th><th>PM2.5（μg/m³）</th></tr></thead><tbody>{rows.map(row => <tr key={row.time}><td>{row.time.slice(0,16)}</td><td className={row.potassium != null && settings.potassiumEnabled !== false && row.potassium > settings.potassiumThreshold ? 'missing-value' : ''}>{format(row.potassium)}</td><td>{format(row.pm25)}</td></tr>)}</tbody></table></div>}
+    {!rows.length ? <div className="empty-state"><h3>暂无数据</h3><p>环境就绪后将自动读取首批数据。</p><button className="secondary-button" onClick={onPrepare}>重新检查环境</button></div> : viewMode === 'chart' ? <MonitoringChart rows={rows} settings={settings} /> : <div className="hourly-table-wrap"><table className="hourly-table"><thead><tr><th>数据时间</th><th>K⁺（μg/m³）</th><th>PM2.5（μg/m³）</th><th>处置</th></tr></thead><tbody>{rows.map(row => <tr key={row.time}><td>{row.time.slice(0,16)}</td><td className={row.potassium != null && settings.potassiumEnabled !== false && row.potassium > settings.potassiumThreshold ? 'missing-value' : ''}>{format(row.potassium)}</td><td>{format(row.pm25)}</td><DispositionCell row={row} entries={data?.dispositions?.[row.time]} /></tr>)}</tbody></table></div>}
     </section>
   </div>;
 }

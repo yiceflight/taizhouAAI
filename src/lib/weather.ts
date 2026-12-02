@@ -7,7 +7,7 @@ export type WeatherView = {
     items?: { key: string; label: string; value: string; level: number }[];
     observedAt: number; fetchedAt: number; temperature: number | null; weatherCode: number | null; windSpeed: number | null; windGusts: number | null; windDirection: number | null; precipitation: number | null } | null;
 };
-export type WeatherCheck = { checkedAt: number; stage: 'creation' | 'preparation' | 'submission' | 'failure' | 'flight_status'; weather: WeatherView };
+export type WeatherCheck = { checkedAt: number; stage: 'preflight' | 'creation' | 'preparation' | 'submission' | 'failure' | 'flight_status'; weather: WeatherView };
 export function forecastWindLabel(weather: WeatherView | undefined, now = Date.now() / 1000) {
   const sample = weather?.current;
   const direction = windDirectionForDegrees(sample?.windDirection);

@@ -1,3 +1,4 @@
+import { reloadForRead } from './page-load.js';
 import { PLAN_URL } from './flight-plan.js';
 
 // Two 12s API requests plus up to 20s for the platform component; leave
@@ -16,21 +17,7 @@ export async function openDjiWeather(chrome, capture) {
     throw new Error('司空气象页面已跳转，请在现有页面完成登录后打开泰州项目天气页，或关闭该页面后刷新天气');
   }
   if (tab?.url === WEATHER_URL) {
-    // reload() resolves when navigation is requested, not when the new document
-    // is ready. tabs.get() can still report the old document as complete then.
-    await new Promise((resolve, reject) => {
-      const finish = error => {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(updated);
-        error ? reject(error) : resolve();
-      };
-      const updated = (id, change) => {
-        if (id === tab.id && change.status === 'complete') finish();
-      };
-      const timer = setTimeout(() => finish(new Error('司空气象页面加载超时')), 25000);
-      chrome.tabs.onUpdated.addListener(updated);
-      chrome.tabs.reload(tab.id).catch(finish);
-    });
+    await reloadForRead(chrome, tab, 25000);
   }
   else {
     tab = await chrome.tabs.create({ url: WEATHER_URL, active: false });

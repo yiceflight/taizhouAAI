@@ -178,6 +178,14 @@ h1 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 .monitor-chart-svg:focus-visible { outline: 2px solid #347e68; outline-offset: 2px; }
 .hourly-table-wrap, .report-table-wrap { overflow-x: auto; }
 .hourly-table, .report-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+.hourly-table td:first-child { white-space: nowrap; }
+.hour-disposition { width: 43%; min-width: 160px; overflow-wrap: anywhere; }
+.hour-disposition summary { cursor: pointer; }
+.hour-disposition summary small { display: inline-block; margin-left: 8px; }
+.hour-disposition small, .hour-disposition.empty { color: #586e62; }
+.hour-disposition ol { margin: 10px 0 0; padding-left: 20px; }
+.hour-disposition li + li { margin-top: 8px; }
+.hour-disposition li p { margin: 2px 0; white-space: pre-line; }
 .hourly-table th, .report-table th { padding: 12px 16px; background: #f3f7f4; color: #526f5d; font-size: 12px; font-weight: 500; white-space: nowrap; }
 .hourly-table td, .report-row td { padding: 12px 16px; border-top: 1px solid #e3eae5; font-variant-numeric: tabular-nums; }
 .missing-value { color: #99551e; }
@@ -372,7 +380,7 @@ h1 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 .topbar { position: relative; z-index: 5; gap: 12px; flex-wrap: wrap; }
 .brand { flex-shrink: 0; max-width: 100%; }
 .topbar-status { display: flex; flex: 0 1 auto; align-items: stretch; gap: 0; margin-left: auto; min-width: 0; max-width: 100%; padding: 0; border: 1px solid #d5e2d9; border-radius: 8px; background: #f8fbf9; }
-.topbar-status .drone-status { padding: 8px 12px; border: 0; border-left: 1px solid #d5e2d9; border-radius: 0; background: transparent; }
+.topbar-status .drone-status { padding: 8px 12px; border: 0; border-radius: 0; background: transparent; }
 .weather-status { position: relative; display: flex; flex-shrink: 0; min-width: 0; max-width: 100%; }
 .weather-status-trigger { display: flex; flex-direction: column; justify-content: center; gap: 4px; max-width: 300px; min-width: 0; padding: 8px 12px; border: 0; border-radius: 0; background: transparent; color: #315b45; text-align: left; }
 .weather-status-trigger:hover, .weather-status-trigger[aria-expanded='true'] { background: #edf5ef; }
@@ -416,7 +424,7 @@ h1 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 .drone-task-body dl > div { margin-bottom: 14px; }
 .drone-task-body dt { color: #637b6b; font-size: 12px; }
 .drone-task-body dd { margin: 3px 0 0; overflow-wrap: anywhere; }
-@media (max-width: 600px) { .topbar-status { flex-wrap: wrap; }.weather-status { width: 100%; }.weather-status-trigger { width: 100%; max-width: none; }.weather-status-heading { white-space: normal; }.weather-status-summary { gap: 4px 8px; }.topbar-status .drone-status { flex-basis: 100%; margin-top: 8px; padding-top: 8px; border-left: 0; border-top: 1px solid #d5e2d9; }.weather-popover { max-height: calc(100dvh - 200px); } }
+@media (max-width: 600px) { .topbar-status { flex-wrap: wrap; }.weather-status { width: 100%; }.weather-status-trigger { width: 100%; max-width: none; }.weather-status-heading { white-space: normal; }.weather-status-summary { gap: 4px 8px; }.weather-popover { max-height: calc(100dvh - 200px); } }
 
 .task-table td { vertical-align: middle; }
 .task-table { min-width: 1120px; table-layout: fixed; }

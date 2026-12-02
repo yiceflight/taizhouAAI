@@ -295,14 +295,13 @@ export async function djiReport(job, inspectPresentation) {
     if(!selected?.url || !/^https:\/\//.test(selected.url))continue;
     const response=await fetch(selected.url,{signal:AbortSignal.timeout(20000)});
     if(!response.ok)throw new Error('司空照片下载失败，请刷新媒体页后重试');
-    const blob=await response.blob();if(blob.size>12000000)throw new Error('照片超过 12 MB');
-    const bytes=new Uint8Array(await blob.arrayBuffer());
+    const blob=await response.blob();
+    const bytes=new Uint8Array(await blob.slice(0, 3).arrayBuffer());
     const mime=bytes[0]===255&&bytes[1]===216?'image/jpeg':bytes[0]===137&&bytes[1]===80?'image/png':null;
     if(!mime)throw new Error('司空照片不是 JPEG/PNG');
     const bitmap=await createImageBitmap(blob);const width=bitmap.width,height=bitmap.height;bitmap.close();
     if(width<600||height<400)throw new Error('司空仅返回缩略图，请等待原图上传');
     if((selected.ext?.width>0 && width!==Number(selected.ext.width))||(selected.ext?.height>0 && height!==Number(selected.ext.height)))throw new Error('下载照片尺寸与平台原图不符');
-    const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(new Blob([bytes],{type:mime}));});
     if (typeof inspectPresentation !== 'function') throw new Error('请更新插件以完整保留司空照片标注');
     let capturePlan = null, previous = '', stable = 0, lastError;
     for (let check = 0; check < 40; check++) {
@@ -315,7 +314,7 @@ export async function djiReport(job, inspectPresentation) {
       } catch (error) { lastError = error; stable = 0; previous = ''; }
     }
     if (!capturePlan) throw lastError || new Error('司空照片标注尚未稳定，请等待加载完成后重试');
-    return {url:location.href,folder,name:job.name,dataUrl,kind:'司空原始照片',capturePlan};
+    return {url:location.href,folder,name:job.name,blob,mime,byteLength:blob.size,kind:'司空原始照片',capturePlan};
   }
   throw new Error('未取得司空照片原图，请关闭预览后重试；如仍失败请检查照片是否已完成上传');
 }

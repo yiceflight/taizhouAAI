@@ -23,6 +23,19 @@ async function captureStableHealth(chrome, capture, tabId, timing = {}) {
   }
 }
 
+export async function mayRefreshBusinessPage(chrome, tab) {
+  if (/[/#](login|signin)([/?#]|$)/i.test(tab.url)) return false;
+  if (tab.url.startsWith(`${PLAN_URL}/create-plan`)) return false;
+  if (new URL(tab.url).origin === 'https://fh.dji.com') {
+    const saved = await chrome.storage.local.get(null);
+    if (Object.entries(saved).some(([key, value]) =>
+      (/^flight-[a-f0-9-]{36}$/.test(key) || key.startsWith('flight-report-tab:') ||
+        ['flight-task-sync-tab', 'flight-monitor-tab', 'weatherTabId'].includes(key))
+      && (value === tab.id || value?.tabId === tab.id))) return false;
+  }
+  return true;
+}
+
 // Actual tab activation is serialized across concurrent site checks. Do not
 // focus the browser window, and do not undo a tab switch made by the user.
 let activationTail = Promise.resolve();
@@ -69,13 +82,8 @@ export async function captureHealth(chrome, capture, tabId, timing = {}) {
   // business page, never a login page or a page the user navigated to.
   let reloaded = false;
   const reloadAllowed = async () => {
-    if (original.url.startsWith(`${PLAN_URL}/create-plan`)) return false;
     if (timing.canReload && !await timing.canReload()) return false;
-    if (origin === 'https://fh.dji.com') {
-      const saved = await chrome.storage.local.get(null);
-      if (Object.entries(saved).some(([key, value]) => /^flight-[a-f0-9-]{36}$/.test(key) && value === tabId)) return false;
-    }
-    return true;
+    return mayRefreshBusinessPage(chrome, original);
   };
   const reload = async () => {
     if (/[/#](login|signin)([/?#]|$)/i.test(original.url) || reloaded) return false;
@@ -89,7 +97,8 @@ export async function captureHealth(chrome, capture, tabId, timing = {}) {
     await samePage();
     if (!await reloadAllowed()) return false;
     reloaded = true;
-    await chrome.tabs.reload(tabId);
+    if (timing.reloadPage) await timing.reloadPage(original);
+    else await chrome.tabs.reload(tabId);
     const deadline = now() + 20000;
     while (now() < deadline) {
       await pause(250);
@@ -163,6 +172,7 @@ export async function captureHealth(chrome, capture, tabId, timing = {}) {
     }
   };
   if (original.discarded || original.frozen) return activate();
+  if (timing.refreshFirst && original.status === 'complete') await reload();
   let result;
   try { result = await read(); }
   catch (error) {
@@ -202,7 +212,7 @@ async function openForHealth(chrome, capture, url, name, timing) {
     const current = await chrome.tabs.get(tab.id);
     if (new URL(current.url).origin !== origin) throw new Error(`${name}跳转到非授权网站，已停止验证`);
     if (current.status === 'complete' || current.discarded || current.frozen) {
-      const health = await capture(tab.id, { type: 'site-health' });
+      const health = await capture(tab.id, { type: 'site-health', refreshPage: tabs.length > 0 });
       if (new URL(health.url).origin !== origin) throw new Error(`${name}验证页面来源不匹配`);
       return { ...health, tabId: tab.id };
     }

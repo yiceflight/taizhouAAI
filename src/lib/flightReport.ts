@@ -62,7 +62,9 @@ export function localFlightDisplay(event: LocalFlightEvent): { label: string; ac
   const states: Record<string, [string, string]> = {
     countdown: ['等待起飞检查', '等待倒计时结束'],
     preparing: event.source === 'preview' ? ['正在演练填写', '仅演练 · 不提交起飞'] : ['正在准备起飞', '等待起飞前检查'],
-    ready: event.source === 'preview' ? ['填写演练已就绪', '仅演练 · 不提交起飞'] : ['待人工确认', '请到司空确认计划'],
+    dismissed: ['已结束本地处理', '查看任务记录'],
+    review_pending: ['计划状态待核查', '请到司空查看任务状态'],
+    ready: event.source === 'preview' ? ['填写演练已就绪', '仅演练 · 不提交起飞'] : ['计划状态待核查', '请到司空查看原任务状态'],
     submitting: ['正在提交起飞请求', '等待司空回执'],
     submitted: ['起飞请求已提交', '等待司空确认执行'],
     flying: ['正在执飞', '等待飞行结束'],

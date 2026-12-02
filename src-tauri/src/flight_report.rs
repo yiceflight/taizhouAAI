@@ -24,6 +24,8 @@ mod image_compression;
 use evidence::{photo_facts, Evidence};
 
 const TEMPLATE: &[u8] = include_bytes!("../assets/flight-report-template.docx");
+pub(crate) const ORIGINAL_MAP_MAX_BYTES: usize = 36_000_000;
+const WORD_IMAGE_MAX_WIDTH: u32 = 1600;
 const PROJECT: &str = "/organization/b9fb201d-b230-433d-a1d5-e47736ca06f0/project/c7ea6bbc-110d-4dc9-ac75-4653ebbbca49";
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -437,7 +439,7 @@ fn validate(data: &Collected, now: i64) -> Result<Option<Stats>, String> {
         if t < m.start_time - 300000 || t > m.end_time + 300000 {
             return Err("司空照片与本次飞行时间不匹配，已停止生成。".into());
         }
-        let (bytes, _) = decode_image(&p.data_url)?;
+        let (bytes, _) = decode_photo(&p.data_url)?;
         let (width, height) = image_dimensions(&bytes)?;
         if width < 600 || height < 400 {
             return Err("照片仅为缩略图，无法生成正式快报。".into());
@@ -453,7 +455,13 @@ fn validate(data: &Collected, now: i64) -> Result<Option<Stats>, String> {
             part.as_bytes()
                 .windows(19)
                 .filter_map(|b| std::str::from_utf8(b).ok())
-                .find_map(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok())
+                .find_map(|s| {
+                    // Chrono also accepts signed years and one-digit seconds.
+                    // A folder named FLY-TO-2026-... must start at the four-digit year.
+                    let format = "%Y-%m-%d %H:%M:%S";
+                    NaiveDateTime::parse_from_str(s, format).ok()
+                        .filter(|time| time.format(format).to_string() == s)
+                })
         });
     if !data.media.no_media
         && folder_time.is_none_or(|t| {
@@ -531,15 +539,23 @@ fn validate(data: &Collected, now: i64) -> Result<Option<Stats>, String> {
         peak_time: peak.1,
     }))
 }
+const IMAGE_MAX_BYTES: usize = 12_000_000;
+
 fn decode_image(url: &str) -> Result<(Vec<u8>, &'static str), String> {
-    decode_image_with_limit(url, 12_000_000)
+    decode_image_with_limit(url, IMAGE_MAX_BYTES)
 }
-// Lossless annotated PNGs can be much larger than the source JPEG, especially
-// after browser pixel-rounding correction. Keep the original-photo limit.
+
 fn decode_presentation_image(url: &str) -> Result<(Vec<u8>, &'static str), String> {
     decode_image_with_limit(url, 36_000_000)
 }
 fn decode_image_with_limit(url: &str, max_bytes: usize) -> Result<(Vec<u8>, &'static str), String> {
+    if url.split_once(',').is_some_and(|(_, value)| value.len() > max_bytes.div_ceil(3) * 4) {
+        return Err(format!("图片超过 {} MB 限制", max_bytes / 1_000_000));
+    }
+    decode_photo(url)
+}
+
+fn decode_photo(url: &str) -> Result<(Vec<u8>, &'static str), String> {
     let (value, ext) = if let Some(v) = url.strip_prefix("data:image/png;base64,") {
         (v, "png")
     } else if let Some(v) = url.strip_prefix("data:image/jpeg;base64,") {
@@ -547,9 +563,6 @@ fn decode_image_with_limit(url: &str, max_bytes: usize) -> Result<(Vec<u8>, &'st
     } else {
         return Err("仅接受 PNG 或 JPEG 图片".into());
     };
-    if value.len() > max_bytes / 3 * 4 {
-        return Err(format!("图片超过 {} MB 限制", max_bytes / 1_000_000));
-    }
     let bytes = STANDARD.decode(value).map_err(|_| "图片编码错误")?;
     if (ext == "png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
         || (ext == "jpeg" && !bytes.starts_with(&[255, 216, 255]))
@@ -563,7 +576,7 @@ fn image_dimensions(bytes: &[u8]) -> Result<(i64, i64), String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
         let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as i64;
         let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as i64;
-        if w > 0 && h > 0 && w * h <= 100_000_000 {
+        if w > 0 && h > 0 && w <= 100_000_000 / h {
             return Ok((w, h));
         }
     } else if bytes.starts_with(&[255, 216]) {
@@ -593,7 +606,9 @@ fn image_dimensions(bytes: &[u8]) -> Result<(i64, i64), String> {
             {
                 let h = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as i64;
                 let w = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as i64;
-                if w > 0 && h > 0 && w * h <= 100_000_000 {
+                // The M4TD panorama is a 103.68 MP JPEG. This reads its SOF
+                // dimensions without allocating a decoded panorama.
+                if w > 0 && h > 0 && (w * h <= 100_000_000 || (w, h) == (14400, 7200)) {
                     return Ok((w, h));
                 }
                 break;
@@ -959,7 +974,7 @@ pub async fn collect_flight_report(
                 .request(
                     req.sniff_session.clone().ok_or("请选择可飞页面")?,
                     req.sniff_tab_id.ok_or("请选择可飞页面")?,
-                    json!({"type":"flight-airins","missionId":req.mission.mission_id,"captureChart":true}),
+                    json!({"type":"flight-airins","missionId":req.mission.mission_id,"captureChart":true,"chunkMapOriginal":true}),
                 )
                 .await?,
         )
@@ -967,7 +982,13 @@ pub async fn collect_flight_report(
         if !req.without_air_data && air.chart.as_ref().is_none_or(|c| c.map.is_none()) {
             return Err("未取得可飞 PM2.5 浓度轨迹图，请更新并重新加载浏览器插件后重试".into());
         }
-        if !req.without_air_data && !reuse_air {
+        // Normalize verified maps before preview and caching.
+        let (air, resized_map) = tauri::async_runtime::spawn_blocking(move || {
+            let mut air = air;
+            let resized = air_chart::prepare_report_map(&mut air)?;
+            Ok::<_, String>((air, resized))
+        }).await.map_err(|e| e.to_string())??;
+        if !req.without_air_data && (!reuse_air || resized_map) {
             cache::store_air(&cache_root, &req.mission, &air, Utc::now().timestamp_millis())?;
         }
         let media = if req.no_media {
@@ -1313,7 +1334,7 @@ fn build_docx(
     photos.sort_by_key(|p| photo_time(&p.name).unwrap_or_default());
     let facts = photos
         .iter()
-        .map(|p| decode_image(&p.data_url).map(|(b, _)| photo_facts(&b)))
+        .map(|p| decode_photo(&p.data_url).map(|(b, _)| photo_facts(&b)))
         .collect::<Result<Vec<_>, _>>()?;
     let fallback = Evidence {
         captured_at: issued,
@@ -1342,7 +1363,11 @@ fn build_docx(
             _ => "覆盖范围待核实",
         })
         .unwrap_or("覆盖范围待核实");
-    let anomaly_summary = format!("高温疑似问题{issue_count}组");
+    let anomaly_summary = if photos.is_empty() {
+        "高温疑似问题0组（无照片，无法判定现场异常）".to_owned()
+    } else {
+        format!("高温疑似问题{issue_count}组")
+    };
     let blank = "【 】".to_owned();
     let mut fields = vec![
         ("ISSUE", issue_number.to_string()),
@@ -1494,7 +1519,8 @@ fn build_docx(
         if !groups.iter().any(|group| group.contains(&p.name)) { continue; }
         let id = i + 1000; // avoid the reference masthead drawing's ID
         let (bytes, ext) = p.decode_display_image()?;
-        let (bytes, ext) = image_compression::compress(bytes, ext);
+        let (bytes, ext) = image_compression::for_word(bytes, ext)
+            .map_err(|e| format!("无法处理报告照片 {}：{e}", p.name))?;
         let (width, height) = image_dimensions(&bytes)?;
         let name = format!("media/flight-{id}.{ext}");
         parts.insert(format!("word/{name}"), bytes);
@@ -1804,6 +1830,7 @@ pub async fn save_flight_report(
             // Cancellation of the caller cannot release the guard while the
             // blocking writer is still committing files.
             let _access = access;
+            air_chart::prepare_report_map(&mut data.air)?;
             persist(
                 &root,
                 &data,
@@ -2215,6 +2242,28 @@ mod tests {
         let after_table = &doc[doc.find("</w:tbl>").unwrap() + "</w:tbl>".len()..];
         let next_paragraph = &after_table[..after_table.find("</w:p>").unwrap()];
         assert!(next_paragraph.contains("三、大疆司空平台抓拍图片信息"));
+    }
+    #[test]
+    fn fly_to_empty_folder_matches_actual_start_and_generates_report() {
+        let mut data = photo_only_sample();
+        data.mission.start_time = NaiveDateTime::parse_from_str("2026-12-01 01:49:00", "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_millis();
+        data.mission.end_time = data.mission.start_time + 120_000;
+        data.media.folder = "媒体文件 / 泰州环境监测-FLY-TO-2026-12-01 09:49:55 (UTC+08)".into();
+        data.media.root_folder_id = Some(372798148);
+        data.media.url = format!("https://fh.dji.com{PROJECT}#/media?page=1&size=50&pid=372798148");
+        data.media.no_media = false;
+        data.media.files.clear();
+        data.photos.clear();
+        let now = data.mission.end_time + 60001;
+        validate(&data, now).unwrap();
+        let bytes = build_docx(&data, &[PNG.into(), PNG.into()], now).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut doc = String::new();
+        zip.by_name("word/document.xml").unwrap().read_to_string(&mut doc).unwrap();
+        assert!(doc.contains("0张") && doc.contains("无照片，无法判定现场异常"));
+        assert!(!doc.contains("巡航现场照片及对应位置图"));
+        data.mission.start_time -= 600000;
+        assert!(validate(&data, now).is_err());
     }
     #[test]
     fn root_media_requires_matching_folder_id_and_flight_time() {
@@ -3145,7 +3194,7 @@ mod tests {
         let output = std::env::var("TAIZHOU_TARGET_MAP_OUTPUT").unwrap();
         let data: Collected = serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
         let photos = data.photos.iter().collect::<Vec<_>>();
-        let facts = photos.iter().map(|p| evidence::photo_facts(&decode_image(&p.data_url).unwrap().0)).collect::<Vec<_>>();
+        let facts = photos.iter().map(|p| evidence::photo_facts(&decode_photo(&p.data_url).unwrap().0)).collect::<Vec<_>>();
         let groups = high_temperature_groups(&data).unwrap();
         let points = high_temperature_points(&photos, &facts, &groups);
         fs::write(output, evidence::location_plot(&points).unwrap().unwrap()).unwrap();

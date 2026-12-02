@@ -88,6 +88,7 @@ export async function readFlightStatus(name, expectedUrl) {
       .map(state => state === '任务执行' ? '执行中' : state))];
     return found.length === 1 ? { status: found[0], flightTime: found[0] === '执行成功' ? flightTime(rows[0]) : null } : null;
   };
+  await wait(() => all('[role="tab"],button').some(el => ['未完成', '已结束', '已完成'].includes(label(el))));
   const observations = [];
   for (const tabName of ['未完成', '已结束', '已完成']) {
     const tabs = [...document.querySelectorAll('[role="tab"],button')].filter(visible).filter(e => label(e) === tabName);

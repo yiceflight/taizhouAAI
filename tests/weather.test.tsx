@@ -17,7 +17,7 @@ describe('weather gates',()=>{
     weather.current!.observedAt = now - 1919; // Accepted telemetry can start 2 minutes old.
     expect(weatherPasses(weather)).toBe(true);
     const panel = doc(<WeatherPanel weather={weather} busy={false} onRefresh={noop}/>);
-    expect(panel.querySelector('section')?.textContent).toContain('每 5 分钟更新');
+    expect(panel.querySelector('section')?.textContent).toContain('准备巡查任务时读取天气和风向');
     expect(panel.querySelector('section')?.textContent).toContain('数据有效期 30 分钟');
     weather.current!.fetchedAt = now - 1801;
     expect(weatherPasses(weather)).toBe(false);

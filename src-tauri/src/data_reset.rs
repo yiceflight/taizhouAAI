@@ -73,6 +73,7 @@ fn clear_monitoring_database(path: &Path) -> Result<(), String> {
             task_key TEXT PRIMARY KEY, payload TEXT NOT NULL
         );
         DELETE FROM hourly_observations;
+        DELETE FROM hourly_dispositions;
         DELETE FROM monitor_settings;
         DELETE FROM flight_mission_reasons;
         DELETE FROM flight_mission_weather;

@@ -86,6 +86,7 @@ struct Client {
     last_seen: Instant,
 }
 struct Pending {
+    image_base64: String,
     session: String,
     tab_id: i64,
     sent: bool,
@@ -102,6 +103,7 @@ struct Inner {
     error: Option<String>,
     instance_id: String,
     logger: Option<crate::runtime_log::RuntimeLog>,
+    readiness: Option<crate::readiness::Readiness>,
 }
 #[derive(Clone)]
 pub struct Bridge(Arc<Mutex<Inner>>);
@@ -123,6 +125,8 @@ pub struct TabStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeStatus {
+    #[serde(skip)]
+    pub session: Option<String>,
     pub connected: bool,
     pub clients: usize,
     pub versions: Vec<String>,
@@ -414,6 +418,66 @@ struct Completion {
 struct CancelFlight {
     event_id: String,
 }
+#[derive(Deserialize)]
+struct ImageChunk { session: String, id: String, offset: usize, chunk: String }
+
+async fn image_chunk(
+    State(bridge): State<Bridge>, headers: HeaderMap, Json(input): Json<ImageChunk>,
+) -> Result<Json<Value>, StatusCode> {
+    if !authorized(&headers) { return Err(StatusCode::FORBIDDEN); }
+    let mut inner = bridge.0.lock().unwrap();
+    let pending = inner.pending.get_mut(&input.id)
+        .filter(|p| p.sent && p.session == input.session &&
+            (p.job["type"] == "flight-dji-image" || chunked_map(&p.job)))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if input.offset != pending.image_base64.len() || input.chunk.is_empty() {
+        return Err(StatusCode::CONFLICT);
+    }
+    if chunked_map(&pending.job) && input.offset.saturating_add(input.chunk.len())
+        > crate::flight_report::ORIGINAL_MAP_MAX_BYTES.div_ceil(3) * 4 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    pending.image_base64.push_str(&input.chunk);
+    Ok(Json(json!({"ok":true})))
+}
+
+fn chunked_map(job: &Value) -> bool {
+    job["type"] == "flight-airins" && job["captureChart"] == true && job["chunkMapOriginal"] == true
+}
+
+fn complete_image_data(size: u64, encoded: &str) -> bool {
+    size > 0 && size.div_ceil(3).checked_mul(4) == Some(encoded.len() as u64)
+        && (3 - size % 3) % 3 == encoded.bytes().rev().take_while(|&b| b == b'=').count() as u64
+}
+
+fn assemble_map(mut data: Value, encoded: String) -> Result<Value, String> {
+    let map = data.pointer_mut("/chart/map").and_then(Value::as_object_mut)
+        .ok_or("缺少可飞轨迹图回执")?;
+    let size = map.remove("byteLength").and_then(|v| v.as_u64()).ok_or("轨迹图缺少原图大小")?;
+    if map.contains_key("dataUrl") || map.contains_key("originalDataUrl")
+        || size > crate::flight_report::ORIGINAL_MAP_MAX_BYTES as u64 || !complete_image_data(size, &encoded) {
+        return Err("可飞轨迹图分块与回执不匹配".into());
+    }
+    map.insert("originalDataUrl".into(), Value::String(format!("data:image/png;base64,{encoded}")));
+    Ok(data)
+}
+
+fn assemble_photo(mut data: Value, encoded: String) -> Result<Value, String> {
+    let fields = data.as_object_mut().ok_or("照片回执错误")?;
+    let size = fields.remove("byteLength").and_then(|v| v.as_u64()).ok_or("照片缺少文件大小")?;
+    let mut url = match fields.remove("mime").as_ref().and_then(Value::as_str) {
+        Some("image/jpeg") => String::from("data:image/jpeg;base64,"),
+        Some("image/png") => String::from("data:image/png;base64,"),
+        _ => return Err("照片格式错误".into()),
+    };
+    if !complete_image_data(size, &encoded) {
+        return Err("司空照片分块不完整".into());
+    }
+    url.push_str(&encoded);
+    fields.insert("dataUrl".into(), Value::String(url));
+    Ok(data)
+}
+
 async fn complete(
     State(bridge): State<Bridge>,
     headers: HeaderMap,
@@ -433,6 +497,8 @@ async fn complete(
     let pending = inner.pending.remove(&input.id).unwrap();
     let result = match (input.data, input.error) {
         (_, Some(error)) => Err(error.chars().take(500).collect()),
+        (Some(data), None) if pending.job["type"] == "flight-dji-image" => assemble_photo(data, pending.image_base64),
+        (Some(data), None) if chunked_map(&pending.job) => assemble_map(data, pending.image_base64),
         (Some(data), None) => Ok(data),
         _ => Err("插件未返回采集数据。".into()),
     };
@@ -468,6 +534,7 @@ async fn health_progress(State(bridge): State<Bridge>, headers: HeaderMap, Json(
 impl Bridge {
     pub fn start(&self, app: tauri::AppHandle) {
         use tauri::Manager;
+        self.0.lock().unwrap().readiness = Some(app.state::<crate::readiness::Readiness>().inner().clone());
         self.0.lock().unwrap().logger = Some(
             app.state::<crate::runtime_log::RuntimeLog>()
                 .inner()
@@ -493,6 +560,8 @@ impl Bridge {
                 .route("/diagnose", post(diagnose))
                 .route("/heartbeat", post(heartbeat))
                 .route("/complete", post(complete))
+                .route("/image-chunk", post(image_chunk).layer(DefaultBodyLimit::max(5 * 1024 * 1024)))
+                .route("/photo-chunk", post(image_chunk).layer(DefaultBodyLimit::max(5 * 1024 * 1024)))
                 .route("/health-progress", post(health_progress))
                 .route("/cancel-flight", post(move |headers: HeaderMap, Json(input): Json<CancelFlight>| {
                     let app = app.clone();
@@ -502,7 +571,7 @@ impl Bridge {
                         Ok::<_, StatusCode>(Json(json!({"ok":true})))
                     }
                 }))
-                // One source image (16 MB base64) plus annotated PNG (48 MB), with metadata.
+                // Full-resolution annotation and chart captures still use a single completion.
                 .layer(DefaultBodyLimit::max(68 * 1024 * 1024))
                 .layer(middleware::from_fn(cors))
                 .with_state(bridge.clone());
@@ -539,6 +608,7 @@ impl Bridge {
         let mut inner = self.0.lock().unwrap();
         prune(&mut inner);
         BridgeStatus {
+            session: (inner.clients.len() == 1).then(|| inner.clients.keys().next().unwrap().clone()),
             connected: !inner.clients.is_empty(),
             clients: inner.clients.len(),
             versions: inner.clients.values().map(|c| c.version.clone()).collect(),
@@ -747,12 +817,12 @@ impl Bridge {
     async fn request_inner(&self, session: String, tab_id: i64, job: Value, id: String) -> Result<Value, String> {
         let timeout = if health_job(&job) {
             120
+        } else if job["type"] == "dji-tasks" {
+            65 // Reload, wait for the plan table, then read the bounded task batch.
         } else if job["type"] == "dji-weather" {
             // 25s navigation + 50s page read + focus cleanup and bridge delivery.
             85
-        } else if ["dji-tasks", "dji-routes", "site-health", "jiangsu-health", "airins-health-open", "dji-health-open"]
-            .iter()
-            .any(|kind| job["type"] == *kind)
+        } else if job["type"] == "dji-routes"
         {
             // This budget starts at delivery, separately from queue waiting.
             // Read-only checks run independently of the serial browser lane.
@@ -760,6 +830,7 @@ impl Bridge {
         } else {
             100
         };
+        let business_site = crate::readiness::business_site(&job);
         let (tx, rx) = oneshot::channel();
         let (started_tx, started_rx) = oneshot::channel();
         {
@@ -842,7 +913,8 @@ impl Bridge {
             inner.pending.insert(
                 id.clone(),
                 Pending {
-                    session,
+                    image_base64: String::new(),
+                    session: session.clone(),
                     tab_id,
                     sent: false,
                     queued_at: Instant::now(),
@@ -861,13 +933,21 @@ impl Bridge {
                 return Err(if other.is_err() { "浏览器任务排队超时，尚未执行网站检查，请稍后重试。" } else { "采集连接已中断。" }.into());
             }
         }
-        let result = tokio::time::timeout(Duration::from_secs(timeout), rx).await;
-        self.0.lock().unwrap().pending.remove(&id);
-        match result {
+        let started = Instant::now();
+        let result = match tokio::time::timeout(Duration::from_secs(timeout), rx).await {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => Err("采集连接已中断。".into()),
             Err(_) => Err("采集超时，请确认 Chrome 正在运行、插件已重新加载，并重试。".into()),
+        };
+        let readiness = {
+            let mut inner = self.0.lock().unwrap();
+            inner.pending.remove(&id);
+            inner.readiness.clone()
+        };
+        if let (Some(site), Some(state)) = (business_site, readiness) {
+            state.business_receipt(site, &session, started, &result);
         }
+        result
     }
 }
 #[tauri::command]
@@ -878,12 +958,58 @@ pub fn get_bridge_status(bridge: tauri::State<'_, Bridge>) -> BridgeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_completion_requires_all_chunks_and_exact_padding() {
+        let metadata = json!({"mime":"image/jpeg","byteLength":5});
+        let encoded = ["/9j/", "AQI="].concat();
+        assert_eq!(assemble_photo(metadata.clone(), encoded.clone()).unwrap()["dataUrl"],
+            "data:image/jpeg;base64,/9j/AQI=");
+        assert!(assemble_photo(metadata.clone(), "/9j/".into()).is_err());
+        assert!(assemble_photo(json!({"mime":"image/jpeg","byteLength":6}), encoded).is_err());
+    }
+
+    #[test]
+    fn map_chunks_are_bound_to_a_delivered_capture_and_completed_once() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let (tx, rx) = oneshot::channel();
+            bridge.0.lock().unwrap().pending.insert("map".into(), Pending {
+                image_base64: String::new(), session: "s".into(), tab_id: 1, sent: false,
+                queued_at: Instant::now(), dispatched: None, execution_timeout: 100,
+                job: json!({"type":"flight-airins","captureChart":true,"chunkMapOriginal":true}), result: tx,
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert("origin", ORIGIN.parse().unwrap());
+            headers.insert("host", ADDRESS.parse().unwrap());
+            headers.insert("x-taizhou-bridge", "1".parse().unwrap());
+            let chunk = |session: &str, offset, text: &str| image_chunk(State(bridge.clone()), headers.clone(),
+                Json(ImageChunk { session: session.into(), id: "map".into(), offset, chunk: text.into() }));
+            assert_eq!(chunk("s", 0, "iVBO").await.unwrap_err(), StatusCode::NOT_FOUND);
+            dispatch(&mut bridge.0.lock().unwrap(), "map".into());
+            assert_eq!(chunk("other", 0, "iVBO").await.unwrap_err(), StatusCode::NOT_FOUND);
+            assert!(chunk("s", 0, "iVBO").await.is_ok());
+            assert_eq!(chunk("s", 0, "iVBO").await.unwrap_err(), StatusCode::CONFLICT);
+            assert!(chunk("s", 4, "Rw==").await.is_ok());
+            let metadata = json!({"chart":{"map":{"byteLength":4}}});
+            assert!(assemble_map(metadata.clone(), "iVBO".into()).is_err());
+            assert!(assemble_map(metadata.clone(), "iVBORw=A".into()).is_err());
+            assert!(complete(State(bridge.clone()), headers.clone(), Json(Completion {
+                id: "map".into(), session: "s".into(), error: None, data: Some(metadata),
+            })).await.is_ok());
+            let result = rx.await.unwrap().unwrap();
+            assert_eq!(result["chart"]["map"], json!({"originalDataUrl":"data:image/png;base64,iVBORw=="}));
+            assert_eq!(chunk("s", 0, "iVBO").await.unwrap_err(), StatusCode::NOT_FOUND);
+        });
+    }
+
     #[test]
     fn health_progress_tracks_delivery_and_rejects_unrelated_receipts() {
         tauri::async_runtime::block_on(async {
             let bridge = Bridge::default();
             let (tx, _rx) = oneshot::channel();
             bridge.0.lock().unwrap().pending.insert("check".into(), Pending {
+                image_base64: String::new(),
                 session:"session".into(), tab_id:-1, sent:false,
                 queued_at:Instant::now() - Duration::from_secs(16), dispatched:None,
                 execution_timeout:120,
@@ -921,6 +1047,7 @@ mod tests {
             let (started, receiver) = oneshot::channel();
             receivers.push(receiver);
             inner.pending.insert(i.to_string(), Pending {
+                image_base64: String::new(),
                 session: "a".into(), tab_id: i, sent: i == 0,
                 queued_at: Instant::now(), dispatched: Some(started), execution_timeout: 35,
                 job: json!({"type": if i < 2 { "dji-submit" } else { "site-health" }, "expiresAt": chrono::Utc::now().timestamp_millis() + 1_000}), result: tx,
@@ -945,6 +1072,7 @@ mod tests {
             inner.pending.insert(
                 id.into(),
                 Pending {
+                    image_base64: String::new(),
                     session: session.into(),
                     tab_id: -1,
                     sent: false,
@@ -968,6 +1096,7 @@ mod tests {
         inner.pending.insert(
             "new-weather".into(),
             Pending {
+                image_base64: String::new(),
                 session: "a".into(),
                 tab_id: -1,
                 sent: false,
@@ -989,6 +1118,7 @@ mod tests {
         for (id, kind) in [("one", "flight-dji-list"), ("two", "flight-dji-image"), ("three", "flight-dji-image"), ("four", "flight-dji-image"), ("history", "dji-tasks")] {
             let (tx, _) = oneshot::channel();
             inner.pending.insert(id.into(), Pending {
+                image_base64: String::new(),
                 session: "a".into(), tab_id: 2, sent: false, queued_at: Instant::now(), dispatched: None, execution_timeout: 35,
                 job: json!({"type": kind, "expiresAt": future}), result: tx,
             });
@@ -1010,6 +1140,7 @@ mod tests {
         for id in 0..12 {
             let (tx, _) = oneshot::channel();
             inner.pending.insert(id.to_string(), Pending {
+                image_base64: String::new(),
                 session: "a".into(), tab_id: id, sent: false, queued_at: Instant::now(),
                 dispatched: None, execution_timeout: 35,
                 job: json!({"type":"capture", "expiresAt": future}), result: tx,

@@ -19,7 +19,7 @@ export const targetSites: TargetSite[] = [
   {
     id: "dji",
     name: "大疆司空",
-    description: "超标巡查计划 · 填写后人工确认",
+    description: "超标巡查计划 · 核对后自动提交",
     url: "https://fh.dji.com/organization/b9fb201d-b230-433d-a1d5-e47736ca06f0/project/c7ea6bbc-110d-4dc9-ac75-4653ebbbca49#/plan",
     hostPattern: "https://fh.dji.com/*",
   },

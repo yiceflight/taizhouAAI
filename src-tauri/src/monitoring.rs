@@ -69,6 +69,7 @@ pub struct MonitorView {
     total: i64,
     rows: Vec<HourRow>,
     query_through: Option<String>,
+    dispositions: std::collections::BTreeMap<String, Vec<crate::flight::hourly_log::Entry>>,
     flight: crate::flight::View,
     weather: crate::weather::View,
     settings: crate::settings::Settings,
@@ -85,6 +86,10 @@ pub(crate) fn connect(path: &Path) -> Result<Connection, String> {
             unit TEXT NOT NULL, source_url TEXT NOT NULL, data_source TEXT NOT NULL,
             common_site_type TEXT NOT NULL, synced_at TEXT NOT NULL,
             PRIMARY KEY(city_code, observed_at));
+        CREATE TABLE IF NOT EXISTS hourly_dispositions (
+            id INTEGER PRIMARY KEY, hour TEXT NOT NULL, subject TEXT NOT NULL, at INTEGER,
+            task TEXT, title TEXT NOT NULL, detail TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS hourly_dispositions_subject ON hourly_dispositions(hour, subject, id);
         CREATE TABLE IF NOT EXISTS monitor_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS flight_mission_reasons (
             mission_id INTEGER PRIMARY KEY CHECK(mission_id > 0),
@@ -149,6 +154,28 @@ fn window(db: &Connection) -> Result<(String, String), String> {
         end.format(FORMAT).to_string(),
     ))
 }
+// The platform reads contiguous time ranges. Split around complete hours so a
+// missing reading never causes a neighbouring completed hour to be polled again.
+fn incomplete_ranges(db: &Connection, start: &str, end: &str) -> Result<Vec<(String, String)>, String> {
+    let settings = crate::settings::read(db)?;
+    let mut stmt = db.prepare("SELECT observed_at FROM hourly_observations WHERE city_code='321200'
+        AND observed_at BETWEEN ?1 AND ?2 AND (NOT ?3 OR potassium IS NOT NULL) AND (NOT ?4 OR pm25 IS NOT NULL)").map_err(|e| e.to_string())?;
+    let complete = stmt.query_map(params![start, end, settings.potassium_enabled, settings.pm25_enabled], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?.collect::<Result<std::collections::HashSet<_>, _>>().map_err(|e| e.to_string())?;
+    let mut ranges = Vec::new();
+    let mut first = None;
+    let mut hour = parse(start)?;
+    let last = parse(end)?;
+    while hour <= last {
+        let time = hour.format(FORMAT).to_string();
+        if complete.contains(&time) {
+            if let Some(from) = first.take() { ranges.push((from, (hour - Duration::hours(1)).format(FORMAT).to_string())); }
+        } else if first.is_none() { first = Some(time); }
+        hour += Duration::hours(1);
+    }
+    if let Some(from) = first { ranges.push((from, end.to_owned())); }
+    Ok(ranges)
+}
 fn requested_window(range: &str) -> Result<(String, String), String> {
     let end = current_hour();
     let start = match range {
@@ -197,15 +224,36 @@ fn validate_batch(batch: &Batch, start: &str, end: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn persist(db: &mut Connection, batch: Batch, start: &str, end: &str, advance_cursor: bool) -> Result<(), String> {
+fn persist(db: &mut Connection, batch: Batch, start: &str, end: &str, advance_cursor: bool, evaluate_flight: bool) -> Result<(), String> {
     validate_batch(&batch, start, end)?;
-    let synced = now().format(FORMAT).to_string();
+    let sync_time = now();
+    let synced = sync_time.format(FORMAT).to_string();
     let tx = db.transaction().map_err(|e| e.to_string())?;
     for row in batch.rows {
+        let previous: Option<(Option<f64>, Option<f64>)> = tx.query_row(
+            "SELECT potassium, pm25 FROM hourly_observations WHERE city_code='321200' AND observed_at=?",
+            [&row.time], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(|e| e.to_string())?;
+        let age = sync_time - parse(&row.time)?;
+        // A range refresh updates older rows too. Only log data changes, so that
+        // repeatedly fetching the same values cannot bury the actual task receipt.
+        let (old_k, old_pm) = previous.unwrap_or_default();
+        let (k, pm) = (old_k.or(row.potassium), old_pm.or(row.pm25));
+        if previous == Some((k, pm)) { continue; }
         tx.execute("INSERT INTO hourly_observations(city_code,observed_at,potassium,pm25,unit,source_url,data_source,common_site_type,synced_at)
             VALUES ('321200',?,?,?,?,?,'A_6','30',?) ON CONFLICT(city_code,observed_at) DO UPDATE SET
-            potassium=COALESCE(excluded.potassium,hourly_observations.potassium),pm25=COALESCE(excluded.pm25,hourly_observations.pm25),source_url=excluded.source_url,synced_at=excluded.synced_at",
+            potassium=COALESCE(hourly_observations.potassium,excluded.potassium),pm25=COALESCE(hourly_observations.pm25,excluded.pm25),source_url=excluded.source_url,synced_at=excluded.synced_at",
             params![row.time, row.potassium, row.pm25, batch.unit, batch.url, synced]).map_err(|e| e.to_string())?;
+        let title = if !evaluate_flight { "仅同步数据，监测尚未启动" }
+            else if k.is_none() && pm.is_none() { "两项数据均缺测" }
+            else if age > Duration::hours(3) { "历史补录，已过触发有效期" }
+            else if age < Duration::zero() { "数据时间晚于同步时间，未参与触发" }
+            else { "小时数据已同步" };
+        let value = |v: Option<f64>| v.map(|n| n.to_string()).unwrap_or_else(|| "缺测".into());
+        let detail = format!("K⁺ {}，PM2.5 {}（μg/m³）", value(k), value(pm));
+        tx.execute("INSERT INTO hourly_dispositions(hour, subject, at, title, detail)
+            VALUES (?1, 'sync', ?2, ?3, ?4)",
+            params![row.time, chrono::Utc::now().timestamp_millis(), title, detail]).map_err(|e| e.to_string())?;
     }
     if advance_cursor {
         put(&tx, "query_through", end)?;
@@ -263,8 +311,9 @@ async fn sync_inner(
     }
     let _guard = Busy(&monitor.busy);
     *monitor.last_attempt.lock().unwrap() = Some(now().format(FORMAT).to_string());
+    let mut persisted_range = false;
     let result = async {
-        let db = database(app)?;
+        let mut db = database(app)?;
         let (start, end) = match requested_range {
             Some(range) => requested_window(range)?,
             None => window(&db)?,
@@ -277,17 +326,16 @@ async fn sync_inner(
             .find(|site| site.id == "map" && site.state == "ready")
             .ok_or("江苏大气站尚未通过 API 验证，请重新验证登录状态。")?;
         let (session, tab) = bridge.hourly_target(verified)?;
-        let raw = bridge
-            .request(
-                session,
-                tab,
-                json!({"type":"jiangsu-hourly", "startTime":start, "endTime":end}),
-            )
-            .await?;
-        let batch: Batch =
-            serde_json::from_value(raw).map_err(|_| "小时采集数据格式不正确".to_string())?;
-        let count = batch.rows.len();
-        persist(&mut database(app)?, batch, &start, &end, requested_range.is_none())?;
+        let ranges = if requested_range.is_some() { vec![(start.clone(), end.clone())] } else { incomplete_ranges(&db, &start, &end)? };
+        let mut count = 0;
+        for (index, (from, through)) in ranges.into_iter().enumerate() {
+            let raw = bridge.request(session.clone(), tab, json!({"type":"jiangsu-hourly", "startTime":from, "endTime":through, "refreshPage": index == 0})).await?;
+            let batch: Batch = serde_json::from_value(raw).map_err(|_| "小时采集数据格式不正确".to_string())?;
+            count += batch.rows.len();
+            persist(&mut db, batch, &from, &through, false, trigger_flight)?;
+            persisted_range = true;
+        }
+        if requested_range.is_none() { put(&db, "query_through", &end)?; }
         crate::runtime_log::record(
             app,
             "info",
@@ -300,7 +348,7 @@ async fn sync_inner(
     }
     .await;
     *monitor.error.lock().unwrap() = result.as_ref().err().cloned();
-    if result.is_ok() && trigger_flight {
+    if (result.is_ok() || persisted_range) && trigger_flight {
         // Flight preparation has its own persistent status; a failure must not
         // turn a successful measurement import into a reported sync failure.
         if let Err(error) = crate::flight::after_sync(app).await {
@@ -327,7 +375,6 @@ pub fn start(app: tauri::AppHandle) {
                         .started
                         .load(Ordering::SeqCst)
                     {
-                        let _ = crate::readiness::refresh(&app).await;
                         match crate::readiness::require_monitoring(&app, true) {
                             Ok(()) => {
                                 let _ = sync(&app, true, None).await;
@@ -372,7 +419,7 @@ pub fn start(app: tauri::AppHandle) {
                     json!({}),
                 ),
             }
-            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
         }
     });
 }
@@ -408,6 +455,10 @@ pub fn get_monitoring(
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?,
+        dispositions: match (rows.last(), rows.first()) {
+            (Some(oldest), Some(newest)) => crate::flight::hourly_log::read(&db, &oldest.time, &newest.time)?,
+            _ => Default::default(),
+        },
         rows,
         query_through: setting(&db, "query_through")?,
         flight: crate::flight::view(&db)?,
@@ -482,7 +533,7 @@ mod tests {
         serde_json::from_value(json!({"url":SOURCE_URL,"city":"泰州市","cityCode":"321200","unit":"μg/m³","dataSource":"A_6","commonSiteType":"30","startTime":"2026-09-16 00:00:00","endTime":"2026-09-17 00:00:00","rows":rows})).unwrap()
     }
     fn save(db: &mut Connection, data: Batch) -> Result<(), String> {
-        persist(db, data, "2026-09-16 00:00:00", "2026-09-17 00:00:00", true)
+        persist(db, data, "2026-09-16 00:00:00", "2026-09-17 00:00:00", true, true)
     }
     #[test]
     fn fresh_report_batch_preserves_revised_and_missing_values() {
@@ -565,7 +616,7 @@ mod tests {
             db.query_row("SELECT potassium FROM hourly_observations", [], |r| r
                 .get::<_, f64>(0))
                 .unwrap(),
-            1.25
+            0.0
         );
         assert_eq!(
             setting(&db, "query_through").unwrap().unwrap(),
@@ -629,6 +680,22 @@ mod tests {
         );
     }
     #[test]
+    fn polling_ranges_exclude_complete_hours_and_respect_enabled_metrics() {
+        let mut db = connect(Path::new(":memory:")).unwrap();
+        let first = "2026-09-16 01:00:00";
+        let middle = "2026-09-16 02:00:00";
+        let last = "2026-09-16 03:00:00";
+        save(&mut db, batch(json!([
+            {"time":first,"potassium":null,"pm25":72},
+            {"time":middle,"potassium":0,"pm25":0}
+        ]))).unwrap();
+        assert_eq!(incomplete_ranges(&db, first, last).unwrap(), vec![(first.to_string(), first.to_string()), (last.to_string(), last.to_string())]);
+        let settings = crate::settings::Settings { potassium_enabled: false, ..Default::default() };
+        crate::settings::save_and_reconcile(&db, &settings, now()).unwrap();
+        assert_eq!(incomplete_ranges(&db, first, last).unwrap(), vec![(last.to_string(), last.to_string())]);
+        assert!(incomplete_ranges(&db, first, middle).unwrap().is_empty());
+    }
+    #[test]
     fn catchup_advances_in_bounded_overlapping_windows() {
         let db = connect(Path::new(":memory:")).unwrap();
         put(&db, "query_through", "2026-01-01 00:00:00").unwrap();
@@ -681,19 +748,19 @@ mod tests {
             let old=(current_hour()-Duration::days(20)).format(FORMAT).to_string();
             let (start,end)=requested_window(range).unwrap();
             let make=|| Batch {url:SOURCE_URL.into(),city:"泰州市".into(),city_code:"321200".into(),unit:"μg/m³".into(),data_source:"A_6".into(),common_site_type:"30".into(),start_time:start.clone(),end_time:end.clone(),rows:vec![HourRow{time:end.clone(),potassium:Some(1.5),pm25:None}]};
-            persist(&mut db,make(),&start,&end,false).unwrap();
+            persist(&mut db,make(),&start,&end,false,true).unwrap();
             assert_eq!(setting(&db,"query_through").unwrap(),None);
             assert_eq!(parse(&window(&db).unwrap().1).unwrap()-parse(&window(&db).unwrap().0).unwrap(),Duration::days(7));
             put(&db,"query_through",&old).unwrap();
             let before=window(&db).unwrap();
-            persist(&mut db,make(),&start,&end,false).unwrap();
+            persist(&mut db,make(),&start,&end,false,true).unwrap();
             assert_eq!(setting(&db,"query_through").unwrap().as_deref(),Some(old.as_str()));
             assert_eq!(window(&db).unwrap(),before);
             assert!(setting(&db,"last_success").unwrap().is_some());
             assert_eq!(db.query_row("SELECT COUNT(*) FROM hourly_observations",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             let (a,b)=before;
             let mut automatic=make(); automatic.start_time=a.clone();automatic.end_time=b.clone();automatic.rows.clear();
-            persist(&mut db,automatic,&a,&b,true).unwrap();
+            persist(&mut db,automatic,&a,&b,true,true).unwrap();
             assert_eq!(setting(&db,"query_through").unwrap().as_deref(),Some(b.as_str()));
         }
     }

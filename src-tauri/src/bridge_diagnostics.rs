@@ -260,6 +260,7 @@ mod tests {
     #[test]
     fn heartbeat_checks_do_not_equate_missing_with_uninstalled_or_tcp_with_ready() {
         let mut snapshot = BridgeStatus {
+            session: None,
             connected: false,
             clients: 0,
             versions: vec![],

@@ -33,12 +33,13 @@ export function enterJiangsuAnalysis() {
 // A stale login tab must not hide the user's authenticated map tab.
 export async function prepareJiangsuForHealth(chrome, capture, timing = {}, enterBusiness) {
   const now = timing.now || Date.now;
-  const pause = timing.pause || (() => new Promise(resolve => setTimeout(resolve, 250)));
+  const pause = timing.pause || (() => new Promise(resolve => setTimeout(resolve, 1500)));
   const origin = new URL(JIANGSU_URL).origin;
   const loginPage = url => /[/#](login|signin)([/?#]|$)/i.test(url);
   const tabs = (await chrome.tabs.query({ url: `${origin}/*` }))
     .filter(tab => new URL(tab.url).origin === origin)
     .sort((a, b) => Number(loginPage(a.url)) - Number(loginPage(b.url)) || a.id - b.id);
+  const existing = new Set(tabs.map(tab => tab.id));
   if (!tabs.length) tabs.push(await chrome.tabs.create({ url: JIANGSU_URL, active: false }));
   const entered = new Set();
   const deadline = now() + 20000;
@@ -49,7 +50,7 @@ export async function prepareJiangsuForHealth(chrome, capture, timing = {}, ente
       const tab = await chrome.tabs.get(id);
       if (new URL(tab.url).origin !== origin) throw new Error('江苏大气站跳转到非授权网站，已停止验证');
       if (tab.status !== 'complete') continue;
-      const health = await capture(id, { type: 'site-health' }).catch(() => ({ url: tab.url, state: 'error', message: '此标签页验证失败，请检查页面或网络后重试' }));
+      const health = await capture(id, { type: 'site-health', refreshPage: existing.delete(id) }).catch(() => ({ url: tab.url, state: 'error', message: '此标签页验证失败，请检查页面或网络后重试' }));
       if (new URL(health.url).origin !== origin) throw new Error('江苏大气站验证页面来源不匹配');
       if (health.state === 'page_required' && health.needsBusinessPage === true && loginPage(health.url)) {
         if (!entered.size && enterBusiness) {
@@ -86,7 +87,13 @@ export async function queryJiangsuHourly(startTime, endTime, getApi = findJiangs
     throw new Error("江苏大气站登录状态已变化，请等待系统重新验证");
   }
   const url = location.href;
-  const api = getApi();
+  let api = getApi();
+  const deadline = Date.now() + 10000;
+  while (!api && Date.now() < deadline && location.href === url) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    api = getApi();
+  }
+  if (location.href !== url) throw new Error("查询期间页面已跳转，请重新验证登录状态");
   if (!api) throw new Error("江苏大气站 API 客户端尚未就绪或平台结构已变化");
   const check = (response) => {
     if (response?.code !== 0 || !Array.isArray(response.data)) throw new Error("江苏大气站查询失败，请检查登录状态后重试");

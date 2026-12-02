@@ -1,12 +1,58 @@
-//! Compress only DOCX display copies, never archived evidence. No resizing,
-//! smoothing, or chroma subsampling. Failed/unsafe/unhelpful conversions retain
-//! the exact input. Quality is bounded rather than reduced to meet a size target.
-use image::{ImageDecoder, ImageReader, RgbImage};
+//! Prepare the width-limited copy of a FlightHub picture embedded in Word.
+use super::WORD_IMAGE_MAX_WIDTH;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ImageDecoder, ImageEncoder, ImageReader, RgbImage};
 // Keep libjpeg linked in release/LTO builds: the C helper calls it directly.
 use mozjpeg_sys as _;
 use std::io::Cursor;
 
-pub(super) fn compress(bytes: Vec<u8>, ext: &'static str) -> (Vec<u8>, &'static str) {
+pub(super) fn for_word(
+    bytes: Vec<u8>,
+    ext: &'static str,
+) -> image::ImageResult<(Vec<u8>, &'static str)> {
+    let mut decoder = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    if decoder.dimensions().0 <= WORD_IMAGE_MAX_WIDTH
+        && orientation == image::metadata::Orientation::NoTransforms
+    {
+        drop(decoder);
+        return Ok(compress(bytes, ext));
+    }
+
+    // Orient before measuring the displayed width. Only the report copy is
+    // re-encoded; the archived camera image still contains the original EXIF.
+    let profile = decoder.icc_profile()?;
+    let cmyk = decoder.original_color_type() == image::ExtendedColorType::Cmyk8;
+    let mut display = image::DynamicImage::from_decoder(decoder)?;
+    display.apply_orientation(orientation);
+    if display.width() > WORD_IMAGE_MAX_WIDTH {
+        display = display.resize(
+            WORD_IMAGE_MAX_WIDTH,
+            display.height(),
+            image::imageops::FilterType::Lanczos3,
+        );
+    }
+
+    // PNG retains alpha and bit depth if a smaller quality-checked JPEG is
+    // unavailable. A CMYK profile does not describe the decoder's RGB pixels.
+    let mut png = Vec::new();
+    let mut encoder =
+        PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::Adaptive);
+    if let Some(icc) = profile.filter(|_| !cmyk) {
+        encoder
+            .set_icc_profile(icc)
+            .map_err(image::ImageError::Unsupported)?;
+    }
+    display.write_with_encoder(encoder)?;
+    Ok(match candidate(&png, ext == "jpeg") {
+        Some(jpeg) => (jpeg, "jpeg"),
+        None => (png, "png"),
+    })
+}
+
+fn compress(bytes: Vec<u8>, ext: &'static str) -> (Vec<u8>, &'static str) {
     // Every attempt starts from the archived original, never a previous encode.
     let candidate = candidate(&bytes, ext == "jpeg");
     let fallback = if ext == "jpeg" {
@@ -203,6 +249,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn word_copy_scales_the_full_picture_and_preserves_alpha_and_profile() {
+        let pixels = image::RgbaImage::from_fn(2000, 2500, |x, _| {
+            if x < 1000 {
+                image::Rgba([20, 40, 60, 100])
+            } else {
+                image::Rgba([60, 40, 20, 255])
+            }
+        });
+        let mut input = Vec::new();
+        let mut encoder = PngEncoder::new(&mut input);
+        let profile = vec![42; 300];
+        encoder.set_icc_profile(profile.clone()).unwrap();
+        pixels.write_with_encoder(encoder).unwrap();
+
+        let (output, ext) = for_word(input, "png").unwrap();
+        assert_eq!(ext, "png");
+        let mut decoder = ImageReader::new(Cursor::new(&output))
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        assert_eq!(decoder.icc_profile().unwrap(), Some(profile));
+        let decoded = image::DynamicImage::from_decoder(decoder)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.dimensions(), (1600, 2000));
+        assert_eq!(decoded.get_pixel(0, 0), pixels.get_pixel(0, 0));
+        assert_eq!(decoded.get_pixel(1599, 1999), pixels.get_pixel(1999, 2499));
+    }
+
+    #[test]
+    fn narrow_portrait_stays_full_height_and_rotated_copy_uses_display_width() {
+        let pixels = RgbImage::from_pixel(300, 1800, image::Rgb([20, 40, 60]));
+        let mut small = Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut small, image::ImageFormat::Png)
+            .unwrap();
+        let original = small.into_inner();
+        assert_eq!(
+            for_word(original.clone(), "png").unwrap(),
+            (original, "png")
+        );
+
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+        // Little-endian EXIF with a single orientation tag, 90° clockwise.
+        encoder
+            .set_exif_metadata(vec![
+                0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+                0, 0,
+            ])
+            .unwrap();
+        pixels.write_with_encoder(encoder).unwrap();
+        let (rotated, _) = for_word(jpeg, "jpeg").unwrap();
+        assert_eq!(
+            crate::flight_report::image_dimensions(&rotated).unwrap(),
+            (1600, 267)
+        );
+    }
+
+    #[test]
     fn quality_guard_rejects_local_damage_and_dimension_changes() {
         let original = RgbImage::from_pixel(256, 256, image::Rgb([100; 3]));
         let mut damaged = original.clone();
@@ -355,7 +462,22 @@ mod tests {
             if !groups.iter().any(|g| g.contains(&p.name)) {
                 continue;
             }
-            let dimensions = crate::flight_report::image_dimensions(&input).unwrap();
+            let mut decoder = ImageReader::new(Cursor::new(&input))
+                .with_guessed_format()
+                .unwrap()
+                .into_decoder()
+                .unwrap();
+            let orientation = decoder.orientation().unwrap();
+            let mut reference = image::DynamicImage::from_decoder(decoder).unwrap();
+            reference.apply_orientation(orientation);
+            let dimensions = (reference.width(), reference.height());
+            if reference.width() > WORD_IMAGE_MAX_WIDTH {
+                reference = reference.resize(
+                    WORD_IMAGE_MAX_WIDTH,
+                    reference.height(),
+                    image::imageops::FilterType::Lanczos3,
+                );
+            }
             std::fs::write(output.join(format!("{i}-before.{ext}")), &input).unwrap();
             let prefix = format!("word/media/flight-{}.", i + 1000);
             let name = zip
@@ -368,11 +490,11 @@ mod tests {
             let output_ext = name.rsplit('.').next().unwrap();
             assert_eq!(
                 crate::flight_report::image_dimensions(&result).unwrap(),
-                dimensions
+                (reference.width().into(), reference.height().into())
             );
             if ext == "jpeg" {
                 assert!(quality_ok(
-                    &image::load_from_memory(&input).unwrap().into_rgb8(),
+                    &reference.to_rgb8(),
                     &image::load_from_memory(&result).unwrap().into_rgb8(),
                     true
                 ));

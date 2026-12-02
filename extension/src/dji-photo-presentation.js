@@ -21,6 +21,32 @@ export async function djiPhotoPresentation(job) {
     return true;
   };
   const stem = job.name.replace(/\.(jpe?g|png)$/i, '');
+  // FlightHub renders spherical photos in krpano, not its flat photo viewer.
+  // The camera original covers the entire sphere. A viewport screenshot would
+  // preserve only the current heading and discard most of the image.
+  const panoramas = [...document.querySelectorAll('.show-area .krpano-wrapper')].filter(visible);
+  if (panoramas.length) {
+    const area = panoramas[0].closest('.show-area');
+    const columns = [...area.querySelectorAll('.detail-desc .column')];
+    const field = label => {
+      const matches = columns.filter(column => column.querySelector('.name')?.textContent.trim() === label);
+      return matches.length === 1 ? matches[0].querySelector('.desc')?.textContent.trim() : null;
+    };
+    const size = field('照片分辨率')?.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+    if (panoramas.length !== 1 || !visible(panoramas[0].querySelector('canvas'))
+        || field('照片名称')?.replace(/\.(jpe?g|png)$/i, '') !== stem
+        || !/^全景图(?:_|$)/.test(field('媒体类型') || '')
+        || !size || Number(size[1]) !== job.width || Number(size[2]) !== job.height) {
+      throw new Error('司空全景预览与当前文件或原图尺寸不匹配');
+    }
+    const rows = area.querySelectorAll('.detail-desc-tag-row');
+    if (rows.length !== 1 || rows[0].children.length || rows[0].textContent.trim()
+        || [...area.querySelectorAll('.ant-spin-spinning')].some(visible)) {
+      throw new Error('全景图标注尚未核实为空，无法仅使用原图');
+    }
+    return {method:'dji-panorama-original-v1', width:job.width, height:job.height,
+      annotationCount:0, labels:[], signature:JSON.stringify([stem, size[1], size[2], 'panorama-no-tags'])};
+  }
   const candidates = [...document.querySelectorAll('.photo-wrapper')].filter(el => visible(el)
     && el.closest('.detail-content')?.querySelector('.photo-name')?.textContent.trim() === stem);
   if (candidates.length !== 1) throw new Error('司空照片预览尚未与当前文件对应，未保存缺少标注的图片');

@@ -3,13 +3,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
 pub const MIN_VERSION: &str = env!("BRIDGE_MIN_EXTENSION_VERSION");
-const MAX_AGE: Duration = Duration::from_secs(120);
+const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const SITES: [(&str, &str); 3] = [
     ("map", "http://61.155.4.60:18080"),
     ("dji", "https://fh.dji.com"),
@@ -31,20 +31,56 @@ pub struct SiteHealth {
 struct Cached {
     health: SiteHealth,
     at: Instant,
+    recheck: bool,
+    request_started: Instant,
 }
+pub type Readiness = Arc<SiteReadiness>;
 #[derive(Default)]
-pub struct Readiness {
+pub struct SiteReadiness {
     sites: Mutex<Vec<Cached>>,
     checking: AtomicBool,
+    site_locks: [tokio::sync::Mutex<()>; 3],
     site_open_attempted: [AtomicBool; 3],
     pub started: AtomicBool,
 }
-impl Readiness {
+impl SiteReadiness {
     pub(crate) fn reset_workspace(&self) {
         self.started.store(false, Ordering::SeqCst);
         self.site_open_attempted
             .iter()
             .for_each(|attempted| attempted.store(false, Ordering::SeqCst));
+    }
+
+    pub(crate) fn business_receipt(
+        &self,
+        index: usize,
+        session: &str,
+        started: Instant,
+        result: &Result<serde_json::Value, String>,
+    ) {
+        let (id, origin) = SITES[index];
+        let mut sites = self.sites.lock().unwrap();
+        let Some(entry) = sites.iter_mut().find(|entry| {
+            entry.health.id == id && entry.health.session.as_deref() == Some(session)
+        }) else { return };
+        if started < entry.request_started {
+            return;
+        }
+        let verified_url = result.as_ref().ok().filter(|data| data["historyError"].is_null())
+            .and_then(|data| data["url"].as_str()).filter(|url| same_origin(url, origin));
+        // Report tabs can be temporary. Only restore a failed routing target
+        // directly when the successful read verified its exact business URL.
+        let usable = verified_url.is_some() && (entry.health.state == "ready"
+            || (entry.health.tab_id.is_some() && entry.health.url.as_deref() == verified_url));
+        entry.request_started = started;
+        entry.recheck = !usable;
+        entry.at = Instant::now();
+        if usable {
+            entry.health.state = "ready".into();
+            entry.health.reason = None;
+            entry.health.checked_at = Some(crate::monitoring::now().format("%Y-%m-%d %H:%M:%S").to_string());
+            entry.health.message = "业务数据读取成功".into();
+        }
     }
 
     fn reserve_site_open(&self, id: &str, missing: bool) -> bool {
@@ -82,6 +118,15 @@ pub struct View {
     pub flight_ready: bool,
     pub report_ready: bool,
     pub started: bool,
+}
+pub(crate) fn business_site(job: &serde_json::Value) -> Option<usize> {
+    match job["type"].as_str()? {
+        "jiangsu-hourly" => Some(0),
+        "dji-tasks" | "dji-routes" | "dji-weather" | "flight-dji-image" | "dji-status" => Some(1),
+        "flight-dji-list" if job["closeOnly"] != true => Some(1),
+        "flight-missions" | "flight-airins" => Some(2),
+        _ => None,
+    }
 }
 pub fn compatible(version: &str) -> bool {
     fn parse(value: &str) -> Option<[u16; 4]> {
@@ -148,10 +193,9 @@ fn valid_jiangsu_health(raw: &serde_json::Value) -> bool {
 pub fn view(app: &tauri::AppHandle) -> View {
     let state = app.state::<Readiness>();
     let bridge = app.state::<Bridge>().status();
-    let cache = state.sites.lock().unwrap();
     let mut result = evaluate(
         &bridge,
-        &cache,
+        &state.sites.lock().unwrap(),
         state.started.load(Ordering::SeqCst),
         state.checking.load(Ordering::SeqCst),
     );
@@ -168,38 +212,22 @@ fn evaluate(
     let sites: Vec<_> = SITES
         .iter()
         .map(|(id, origin)| {
+            let cached = cache.iter().find(|c| c.health.id == *id);
             if !plugin_ready {
+                if !bridge.connected {
+                    if let Some(entry) = cached {
+                        return entry.health.clone();
+                    }
+                }
                 return empty(id, "blocked", "等待插件连接后检测");
             }
-            if let Some(cached) = cache.iter().find(|c| c.health.id == *id) {
-                // Keep the last known result visible while a fresh pass is in
-                // flight. The individual site result replaces it as soon as
-                // that site's request completes, so a temporary tab reload
-                // cannot make a previously verified row flash to "验证中".
-                if checking {
-                    return cached.health.clone();
-                }
-                if cached.health.state == "error"
-                    && cached.health.tab_id.is_none()
-                    && cached.at.elapsed() < MAX_AGE
-                    && !bridge.tabs.iter().any(|t| same_origin(&t.tab.url, origin))
-                {
-                    return cached.health.clone();
-                }
-                let live = bridge.tabs.iter().any(|t| {
-                    Some(&t.session) == cached.health.session.as_ref()
-                        && Some(t.tab.id) == cached.health.tab_id
-                        && Some(&t.tab.url) == cached.health.url.as_ref()
-                        && t.tab.status == "complete"
-                });
-                if live && cached.at.elapsed() < MAX_AGE {
-                    return cached.health.clone();
-                }
+            if let Some(entry) = cached.filter(|entry| binding_matches(entry, bridge, origin)) {
+                return entry.health.clone();
             }
             if bridge.tabs.iter().any(|t| same_origin(&t.tab.url, origin)) {
                 empty(id, "unchecked", "等待验证登录与业务访问")
             } else {
-                empty(id, "not_open", "请打开网站并完成登录")
+                empty(id, "not_open", "请打开网站以验证业务访问")
             }
         })
         .collect();
@@ -221,31 +249,8 @@ fn evaluate(
         sites,
     }
 }
-// The 司空 page was verified within this window, so a scheduler tick may use
-// that result instead of paying for another pass on every attempt.
-const FRESH_CHECK: Duration = Duration::from_secs(45);
-// Returns the current 司空 state, re-verifying it when the last check is too
-// old to decide a launch. Only the 司空 site is checked: it alone gates a
-// takeoff, and re-reading all three sites would slow every attempt.
 pub async fn verify_flight(app: &tauri::AppHandle) -> Result<(), String> {
-    let bridge = app.state::<Bridge>();
-    let snapshot = bridge.status();
-    let fresh = {
-        let state = app.state::<Readiness>();
-        let cache = state.sites.lock().unwrap();
-        cache.iter().find(|cached| cached.health.id == "dji").is_some_and(|cached| {
-            cached.at.elapsed() < FRESH_CHECK
-                && cached.health.state == "ready"
-                && snapshot.tabs.iter().any(|tab| {
-                    Some(&tab.session) == cached.health.session.as_ref()
-                        && Some(tab.tab.id) == cached.health.tab_id
-                        && tab.tab.status == "complete"
-                })
-        })
-    };
-    if !fresh {
-        check_site(app, &snapshot, SITES[1]).await;
-    }
+    check_if_due(app, 1, false).await;
     require_flight(app)
 }
 // Whether a refused launch needs a person. A message that only asks for a
@@ -335,6 +340,9 @@ fn check_report_media(state: View) -> Result<(), String> {
     Ok(())
 }
 pub async fn refresh(app: &tauri::AppHandle) -> Result<(), String> {
+    refresh_sites(app, false).await
+}
+async fn refresh_sites(app: &tauri::AppHandle, force: bool) -> Result<(), String> {
     let state = app.state::<Readiness>();
     if state.checking.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -349,20 +357,52 @@ pub async fn refresh(app: &tauri::AppHandle) -> Result<(), String> {
     let bridge = app.state::<Bridge>();
     let snapshot = bridge.status();
     if !plugin(&snapshot).0 {
-        state.sites.lock().unwrap().clear();
         return Ok(());
     }
-    tokio::join!(
-        check_site(app, &snapshot, SITES[0]),
-        check_site(app, &snapshot, SITES[1]),
-        check_site(app, &snapshot, SITES[2]),
-    );
+    for index in 0..SITES.len() {
+        check_if_due(app, index, force).await;
+    }
     Ok(())
+}
+fn binding_matches(entry: &Cached, bridge: &crate::bridge::BridgeStatus, origin: &str) -> bool {
+    if entry.health.session != bridge.session {
+        return false;
+    }
+    match entry.health.tab_id {
+        Some(id) => bridge.tabs.iter().any(|tab| {
+            tab.tab.id == id && Some(&tab.session) == entry.health.session.as_ref()
+                && Some(&tab.tab.url) == entry.health.url.as_ref()
+        }),
+        None => !bridge.tabs.iter().any(|tab| same_origin(&tab.tab.url, origin)),
+    }
+}
+
+fn due(cache: &[Cached], index: usize, bridge: &crate::bridge::BridgeStatus) -> bool {
+    let (id, origin) = SITES[index];
+    let Some(entry) = cache.iter().find(|entry| entry.health.id == id) else { return true };
+    entry.recheck || !binding_matches(entry, bridge, origin)
+        || entry.health.state == "unchecked"
+        || (entry.health.state != "ready" && entry.at.elapsed() >= FAILURE_RETRY_INTERVAL)
+}
+
+async fn check_if_due(app: &tauri::AppHandle, index: usize, force: bool) {
+    let state = app.state::<Readiness>();
+    let _guard = state.site_locks[index].lock().await;
+    let bridge = app.state::<Bridge>();
+    let snapshot = bridge.status();
+    if !plugin(&snapshot).0 {
+        return;
+    }
+    let Some(session) = snapshot.session.as_deref() else { return };
+    if force || due(&state.sites.lock().unwrap(), index, &snapshot) {
+        check_site(app, &snapshot, SITES[index], session).await;
+    }
 }
 async fn check_site(
     app: &tauri::AppHandle,
     snapshot: &crate::bridge::BridgeStatus,
     (id, origin): (&str, &str),
+    session: &str,
 ) {
     let state = app.state::<Readiness>();
     let bridge = app.state::<Bridge>();
@@ -397,7 +437,8 @@ async fn check_site(
     } else {
         None
     };
-    let health = if let Some((session, tab_id, expected_url)) = target {
+    let started_at = Instant::now();
+    let mut health = if let Some((session, tab_id, expected_url)) = target {
         let result = bridge
             .request(
                 session.clone(),
@@ -479,40 +520,46 @@ async fn check_site(
             .iter()
             .find(|cached| {
                 cached.health.id == id
+                    && cached.health.session.as_deref() == Some(session)
                     && cached.health.state == "error"
                     && cached.health.tab_id.is_none()
             })
             .map(|cached| cached.health.clone())
-            .unwrap_or_else(|| empty(id, "not_open", "请打开网站并完成登录，等待页面加载完成"))
+            .unwrap_or_else(|| empty(id, "not_open", "请打开网站，等待页面加载完成"))
     };
+    health.session.get_or_insert_with(|| session.to_owned());
+    if bridge.single_session().as_deref() != Ok(session) {
+        return;
+    }
     let mut cache = state.sites.lock().unwrap();
+    // A newer business receipt may have arrived while this check was in flight.
+    if cache.iter().any(|entry| entry.health.id == id && entry.health.session.as_deref() == Some(session)
+        && entry.request_started > started_at) {
+        return;
+    }
     cache.retain(|c| c.health.id != id);
     cache.push(Cached {
         health,
+        request_started: started_at,
+        recheck: false,
         at: Instant::now(),
     });
 }
 pub fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut next_check = Instant::now();
         loop {
-            let current = view(&app);
-            if !current.plugin_ready {
-                app.state::<Readiness>().sites.lock().unwrap().clear();
-                // Do not put a newly connected plugin behind a 45-second timer.
-                next_check = Instant::now();
-            } else if Instant::now() >= next_check
-                    || current.sites.iter().any(|s| s.state == "unchecked")
-            {
-                let _ = refresh(&app).await;
-                // A site check can take up to ~35 seconds while a background
-                // page loads and its authenticated API is read. Retrying a
-                // not-yet-ready workspace every 10 seconds needlessly starts
-                // another verification pass and makes the UI oscillate.
-                next_check = Instant::now()
-                    + Duration::from_secs(if view(&app).ready { 45 } else { 30 });
+            let state = app.state::<Readiness>();
+            let snapshot = app.state::<Bridge>().status();
+            if plugin(&snapshot).0 {
+                let needs_check = {
+                    let cache = state.sites.lock().unwrap();
+                    (0..SITES.len()).any(|index| due(&cache, index, &snapshot))
+                };
+                if needs_check {
+                    let _ = refresh(&app).await;
+                }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
@@ -526,7 +573,7 @@ pub async fn check_readiness(app: tauri::AppHandle) -> Result<View, String> {
     if !state.checking.load(Ordering::SeqCst) {
         state.retry_missing_sites(&app.state::<Bridge>().status());
     }
-    refresh(&app).await?;
+    refresh_sites(&app, true).await?;
     Ok(view(&app))
 }
 #[tauri::command]
@@ -688,12 +735,15 @@ mod tests {
                 health.url = Some(tab.tab.url.clone());
                 Cached {
                     health,
+                    request_started: Instant::now(),
+                    recheck: false,
                     at: Instant::now(),
                 }
             })
             .collect();
         (
             crate::bridge::BridgeStatus {
+                session: Some("session".into()),
                 connected: true,
                 clients: 1,
                 versions: vec![MIN_VERSION.into()],
@@ -772,25 +822,50 @@ mod tests {
         );
     }
     #[test]
-    fn rejects_stale_checks_reloads_and_browser_session_replacement() {
+    fn business_results_drive_checks_for_the_matching_session_and_site() {
         let (mut bridge, mut cache) = fixture();
-        // A fresh pass must not make an already verified row flash to an
-        // indeterminate state while its request is still in flight.
-        let checking = evaluate(&bridge, &cache, false, true);
-        assert!(checking.sites.iter().all(|site| site.state == "ready"));
-        cache[0].at = Instant::now() - MAX_AGE;
-        assert!(!evaluate(&bridge, &cache, false, false).ready);
-        cache[0].at = Instant::now();
+        cache[0].at = Instant::now() - Duration::from_secs(24 * 3600);
         bridge.tabs[0].tab.status = "loading".into();
-        assert!(!evaluate(&bridge, &cache, false, false).ready);
-        bridge.tabs[0].tab.status = "complete".into();
-        bridge.tabs[0].session = "different-profile".into();
-        assert!(!evaluate(&bridge, &cache, false, false).ready);
+        assert!(evaluate(&bridge, &cache, true, false).ready);
+        assert!(!due(&cache, 0, &bridge));
+        let state = Readiness::default();
+        *state.sites.lock().unwrap() = cache;
+        let site = business_site(&json!({"type":"jiangsu-hourly"})).unwrap();
+        let failure = Err("网络错误".to_string());
+        state.business_receipt(site, "old-profile", Instant::now(), &failure);
+        assert!(!due(&state.sites.lock().unwrap(), 0, &bridge));
+        state.business_receipt(site, "session", Instant::now(), &failure);
+        assert!(due(&state.sites.lock().unwrap(), 0, &bridge));
+        assert!(!due(&state.sites.lock().unwrap(), 1, &bridge));
+        state.business_receipt(site, "session", Instant::now(), &Ok(json!({"url":crate::monitoring::SOURCE_URL})));
+        assert!(!due(&state.sites.lock().unwrap(), 0, &bridge));
+        bridge.tabs[0].tab.id = 40;
+        assert!(due(&state.sites.lock().unwrap(), 0, &bridge));
+        bridge.session = Some("new-profile".into());
+        assert!(due(&state.sites.lock().unwrap(), 1, &bridge));
+    }
+    #[test]
+    fn recent_verified_read_recovers_its_site_and_old_receipts_cannot_reverse_it() {
+        let (bridge, mut cache) = fixture();
+        let url = cache[1].health.url.clone().unwrap();
+        cache[1].health.state = "login_required".into();
+        let state = Readiness::default();
+        *state.sites.lock().unwrap() = cache;
+        let old = Instant::now();
+        let newer = old + Duration::from_millis(1);
+        state.business_receipt(1, "session", newer, &Ok(json!({"url":url})));
+        state.business_receipt(1, "session", old, &Err("超时".into()));
+        let sites = state.sites.lock().unwrap();
+        assert_eq!(evaluate(&bridge, &sites, true, false).sites[1].state, "ready");
+        assert!(!due(&sites, 1, &bridge));
+        assert_eq!(business_site(&json!({"type":"flight-dji-list","closeOnly":true})), None);
+        assert_eq!(business_site(&json!({"type":"site-health"})), None);
     }
     #[test]
     fn plugin_loss_conflict_or_old_version_cannot_reuse_cached_success() {
         let (mut bridge, cache) = fixture();
         bridge.connected = false;
+        assert_eq!(evaluate(&bridge, &cache, true, false).sites[0].state, "ready");
         assert!(!evaluate(&bridge, &cache, true, false).ready);
         bridge.connected = true;
         bridge.clients = 2;

@@ -55,7 +55,9 @@ pub struct Settings {
     pub potassium_threshold: f64,
     pub pm25_threshold: f64,
     pub takeoff_delay_minutes: u32,
-    pub require_manual_confirmation: bool,
+    // Accept old saved settings; new tasks always dispatch automatically.
+    #[serde(default, rename = "requireManualConfirmation", skip_serializing)]
+    pub(crate) legacy_confirmation: Option<bool>,
     #[serde(default = "default_no_fly_periods")]
     pub no_fly_periods: Vec<NoFlyPeriod>,
     // Accept the legacy field when reading old settings, but never use or write it.
@@ -75,7 +77,7 @@ impl Default for Settings {
             potassium_threshold: 1.0,
             pm25_threshold: 30.0,
             takeoff_delay_minutes: 5,
-            require_manual_confirmation: true,
+            legacy_confirmation: None,
             no_fly_periods: default_no_fly_periods(),
             route_selection_mode: default_route_selection_mode(),
             wind_route_rules: Vec::new(),
@@ -235,7 +237,7 @@ mod tests {
             potassium_threshold: 1.6,
             pm25_threshold: 80.0,
             takeoff_delay_minutes: 15,
-            require_manual_confirmation: false,
+            legacy_confirmation: None,
             no_fly_periods: vec![
                 NoFlyPeriod {
                     start: "05:00".into(),

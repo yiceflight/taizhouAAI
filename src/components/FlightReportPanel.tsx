@@ -35,11 +35,11 @@ function taskTypeLabel(value?: string): string {
   return label || '司空任务';
 }
 function RecordedWeather({ checks }: { checks: WeatherCheck[] }) {
-  const creation = checks.find(check => check.stage === 'creation');
-  if (!creation) return <span>当时天气未记录</span>;
-  const { weather, checkedAt } = creation;
+  const recorded = checks.find(check => check.stage === 'preflight') ?? checks.find(check => check.stage === 'creation');
+  if (!recorded) return <span>当时天气未记录</span>;
+  const { weather, checkedAt } = recorded;
   const sample = weather.current;
-  return <><strong>{sample ? `${currentWeatherText(sample)} · ${sample.airworthy != null ? '机场实测 ' : ''}${measured(sample.temperature, '°C')}` : '当时天气获取不可用'}</strong>{sample && <small>{sample.airworthy != null ? `机场风 ${measured(sample.windSpeed, 'm/s')} · 机场降雨 ${rainfallText(sample)} · 司空预报 ${sample.forecast?.condition ?? '缺测'}` : `风 ${measured(sample.windSpeed, 'm/s')} / 阵风 ${measured(sample.windGusts, 'm/s')} · 降水 ${measured(sample.precipitation, 'mm')}`}</small>}<small>{weather.label} · {weather.reasons.join(' ')}</small><small>任务创建时刻：{beijingTime(checkedAt)}</small><small>天气数据时刻：{sample ? beijingTime(sample.observedAt * 1000) : '未获取'}</small></>;
+  return <><strong>{sample ? `${currentWeatherText(sample)} · ${sample.airworthy != null ? '机场实测 ' : ''}${measured(sample.temperature, '°C')}` : '当时天气获取不可用'}</strong>{sample && <small>{sample.airworthy != null ? `机场风 ${measured(sample.windSpeed, 'm/s')} · 机场降雨 ${rainfallText(sample)} · 司空预报 ${sample.forecast?.condition ?? '缺测'}` : `风 ${measured(sample.windSpeed, 'm/s')} / 阵风 ${measured(sample.windGusts, 'm/s')} · 降水 ${measured(sample.precipitation, 'mm')}`}</small>}<small>{weather.label} · {weather.reasons.join(' ')}</small><small>{recorded.stage === 'preflight' ? '起飞准备时刻' : '任务创建时刻'}：{beijingTime(checkedAt)}</small><small>天气数据时刻：{sample ? beijingTime(sample.observedAt * 1000) : '未获取'}</small></>;
 }
 function executionStatus(task: PatrolTask): { label: string; tone: 'success' | 'warning' | 'danger' | 'active' } {
   if (task.djiTask) {
@@ -238,7 +238,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
           const starts = result.tasks.filter(t => !t.actualTimeMissing && t.mission.startTime > 0).map(t => t.mission.startTime);
           const start = starts.length ? Math.min(...starts) : Date.now();
           const cached = airHistory.current;
-          const history = cached && cached.key === samplingSource && cached.start <= start && Date.now() - cached.at < 300000
+          const history = cached && cached.key === samplingSource && cached.start <= start && Date.now() - cached.at < 30 * 60_000
             ? cached.data : await readAirinsHistory(start, fetchPage, current, latest);
           if (!current()) return null;
           if (history !== cached?.data) airHistory.current = { key: samplingSource, start, at: Date.now(), data: history };
@@ -314,8 +314,13 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       }
     } finally { automaticLock.current = false; }
   };
-  const automatic = useRef(syncAndGenerate);
-  automatic.current = syncAndGenerate;
+  const nextAutomatic = async () => {
+    if (!mediaReady || !selectedDji || automaticLock.current || lock.current || selectedRef.current) return 5000;
+    await syncAndGenerate();
+    return historyPending.current ? 2 * 60_000 : 10 * 60_000;
+  };
+  const automatic = useRef(nextAutomatic);
+  automatic.current = nextAutomatic;
   useEffect(() => {
     if (dataResetRef.current === dataResetKey) return;
     dataResetRef.current = dataResetKey;
@@ -335,7 +340,8 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
     let timer: ReturnType<typeof setTimeout>;
     let stopped = false;
     const tick = async () => {
-      try { await automatic.current(); } finally { if (!stopped) timer = setTimeout(tick, historyPending.current ? 5000 : 60000); }
+      let delay = 10 * 60_000;
+      try { delay = await automatic.current(); } finally { if (!stopped) timer = setTimeout(tick, delay); }
     };
     timer = setTimeout(tick, 5000);
     return () => { stopped = true; clearTimeout(timer); };

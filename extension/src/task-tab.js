@@ -22,7 +22,7 @@ export async function waitForTaskList(expectedUrl) {
 }
 
 // Only reuse a tab owned by task sync; never navigate a user's page.
-export function createTaskTabManager(chrome, { now = Date.now, pause = ms => new Promise(resolve => setTimeout(resolve, ms)), key = 'flight-task-sync-tab' } = {}) {
+export function createTaskTabManager(chrome, { now = Date.now, pause = ms => new Promise(resolve => setTimeout(resolve, ms)), refresh, key = 'flight-task-sync-tab' } = {}) {
   let pending;
   const loginPage = url => /[/#](login|signin)([/?#]|$)/i.test(url || '');
   async function acquire() {
@@ -36,6 +36,10 @@ export function createTaskTabManager(chrome, { now = Date.now, pause = ms => new
     else if (!tab || (tab.pendingUrl || tab.url) !== PLAN_URL) {
       tab = await chrome.tabs.create({ url: PLAN_URL, active: false });
       await chrome.storage.local.set({ [key]: tab.id });
+    }
+    else if (refresh && (tab.discarded || tab.status === 'complete')) {
+      await refresh(tab);
+      tab = await chrome.tabs.get(tab.id);
     }
     // Chrome's memory saver can discard this hidden page. A discarded tab
     // stays "unloaded" until something loads it again, so do that here.

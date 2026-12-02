@@ -51,11 +51,11 @@ export function DroneStatus({ data, ready, started, busy, action, onFlight, comp
   }, [taskDialog]);
 
   const status = flightSummary(data, started && ready, event?.status === 'countdown' ? now : Date.now());
-  const djiWeatherBlocked = !!event && ['ready', 'uncertain', 'not_flown'].includes(event.status) && [event.statusCheckError, event.error].some(value => !!value?.includes('司空平台天气阻飞：') && value.includes('；未继续执行'));
+  const djiWeatherBlocked = !!event && ['review_pending', 'ready', 'uncertain', 'not_flown'].includes(event.status) && [event.statusCheckError, event.error].some(value => !!value?.includes('司空平台天气阻飞：') && value.includes('；未继续执行'));
   const showStatus = !!status.handledCurrentHour || !!status.needsManualLaunch || (event ? isCurrentFlightEvent(event) || djiWeatherBlocked : status.tone === 'danger' || !!status.needsManualLaunch);
   const preview = !!event && (event.preview || event.source === 'preview');
-  const checkable = event && !preview && (['ready', 'submitted', 'uncertain', 'flying', 'paused', 'flight_error'].includes(event.status) || djiWeatherBlocked);
-  const resolvable = event && (['ready', 'flight_error'].includes(event.status) || (event.status === 'not_flown' && djiWeatherBlocked));
+  const checkable = event && !preview && (['review_pending', 'ready', 'submitted', 'uncertain', 'flying', 'paused', 'flight_error'].includes(event.status) || djiWeatherBlocked);
+  const resolvable = event && (['review_pending', 'ready', 'flight_error'].includes(event.status) || (event.status === 'not_flown' && djiWeatherBlocked));
   const cancelable = event && ['countdown', 'preparing'].includes(event.status);
   const active = event && !['dismissed', 'canceled', 'completed', 'failed', 'restricted', 'not_flown'].includes(event.status);
   const changed = !!taskDialog && (taskDialog.event.id !== event?.id || event?.status !== taskDialog.event.status);
@@ -83,7 +83,7 @@ export function DroneStatus({ data, ready, started, busy, action, onFlight, comp
     try { await action('refresh_flight_status', { eventId: event.id }); }
     finally { refreshLock.current = false; setRefreshing(false); }
   };
-  const djiLabel = event?.status === 'ready' ? event.preview ? '查看演练计划 ↗' : '到司空确认起飞 ↗' : '到司空核查任务 ↗';
+  const djiLabel = event?.status === 'ready' && preview ? '查看演练计划 ↗' : '到司空核查任务 ↗';
 
   if (compact && !showStatus) return null;
   if (!showStatus && !resolvable) return <div className="drone-actions"><ManualLaunchButton data={data} ready={ready} started={started} busy={busy} action={action} className="drone-action drone-launch" /></div>;

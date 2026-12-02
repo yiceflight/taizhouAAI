@@ -1,14 +1,15 @@
+import { reloadForRead } from './page-load.js';
 import { createManagedChrome } from './managed-tabs.js';
 const chrome = createManagedChrome(globalThis.chrome);
 import { readOnlyJob, createReadScheduler } from './read-scheduler.js';
 import { collectDjiWeather, openDjiWeather, WEATHER_READ_TIMEOUT_MS, WEATHER_URL } from './dji-weather.js';
-import { checkSiteHealth, captureHealth, openAirinsForHealth, openDjiForHealth, prioritizeHealthJobs } from './site-health.js';
+import { mayRefreshBusinessPage, checkSiteHealth, captureHealth, openAirinsForHealth, openDjiForHealth, prioritizeHealthJobs } from './site-health.js';
 import { readDjiTasks } from './dji-tasks.js';
 import { createTaskTabManager, waitForTaskList } from './task-tab.js';
 import { readDjiRoutes } from './dji-routes.js';
 import { airinsReport, djiReport } from './flight-report.js';
 import { captureAirinsChart } from './airins-chart.js';
-import { captureAirinsMap } from './airins-map.js';
+import { airinsHistoryRouteMatches, captureAirinsMap, sendAirinsMap } from './airins-map.js';
 import { djiPhotoPresentation, captureDjiPresentation } from './dji-photo-presentation.js';
 import { SITE_PATTERNS, allowedUrl, evaluationValue, pageSnapshot } from "./bridge-core.js";
 import { queryJiangsuHourly, normalizeHourly, prepareJiangsuForHealth, findJiangsuApi, enterJiangsuAnalysis } from "./jiangsu.js";
@@ -41,8 +42,8 @@ const tabJanitor = createTabJanitor(chrome, {
   exists: id => globalThis.chrome.tabs.get(id).then(() => true, () => false),
 });
 const readScheduler = createReadScheduler(executeJob, () => void heartbeat());
-const taskTabFor = createTaskTabManager(chrome);
-const monitorTabFor = createTaskTabManager(chrome, { key: 'flight-monitor-tab' });
+const taskTabFor = createTaskTabManager(chrome, { refresh: tab => reloadForRead(chrome, tab) });
+const monitorTabFor = createTaskTabManager(chrome, { key: 'flight-monitor-tab', refresh: tab => reloadForRead(chrome, tab) });
 const reportTabs = new Map();
 const reportTabInflight = new Map();
 const REPORT_MEDIA_ROOT = 'https://fh.dji.com/organization/b9fb201d-b230-433d-a1d5-e47736ca06f0/project/c7ea6bbc-110d-4dc9-ac75-4653ebbbca49#/media?page=1&size=50';
@@ -76,6 +77,10 @@ async function reportTabFor(job) {
       // below instead of failing every retry on the same dead page.
       const loaded = await waitTab(tab.id).then(() => true, () => false);
       if (loaded) {
+        if (job.type === 'flight-dji-list') {
+          if (tab.url.split('#')[0] !== REPORT_MEDIA_ROOT.split('#')[0]) throw new Error('报告媒体页已离开泰州项目，请重新打开');
+          await reloadForRead(chrome, tab);
+        }
         reportTabs.set(key, existing);
         await chrome.storage.local.set({ [savedKey]: { tabId: existing, lastUsedAt: Date.now() } });
         return { key, tab };
@@ -163,7 +168,7 @@ async function cleanupExpiredReportTabs() {
 
 async function capture(tabId, job) {
   if (job?.type === 'flight-dji-list' && job.closeOnly === true) return closeCachedReportTab(job);
-  if (job?.type === 'site-health') return captureHealth(chrome, captureOnce, tabId, {progress:job.healthProgress, deadline:job.expiresAt, canReload: () => !capturing});
+  if (job?.type === 'site-health') return captureHealth(chrome, captureOnce, tabId, {progress:job.healthProgress, deadline:job.expiresAt, refreshFirst: job.refreshPage !== false, reloadPage: tab => reloadForRead(chrome, tab), canReload: () => !capturing});
   return captureOnce(tabId, job);
 }
 async function captureOnce(tabId, job) {
@@ -178,6 +183,11 @@ async function captureOnce(tabId, job) {
   let previousTab = null;
   let attached = false;
   let airChartTab = null;
+  let photoObjectId;
+  const callPhoto = async (fn, args = []) => evaluationValue(await chrome.debugger.sendCommand(
+    {tabId: targetTabId}, 'Runtime.callFunctionOn', {objectId: photoObjectId, functionDeclaration: fn.toString(),
+      arguments: args.map(value => ({value})), awaitPromise: true, returnByValue: true},
+  ));
   try {
     if (job?.type === 'flight-airins' && job.captureChart) {
       if (!Number.isSafeInteger(job.missionId) || job.missionId <= 0) throw new Error('可飞任务编号无效');
@@ -195,15 +205,33 @@ async function captureOnce(tabId, job) {
     const tab = await chrome.tabs.get(targetTabId);
     if (!allowedUrl(tab.url)) throw new Error("仅支持三个已授权业务网站");
     if (tab.status !== "complete") throw new Error("页面尚未加载完成");
+    if (job?.type === 'capture' && await mayRefreshBusinessPage(chrome, tab)) {
+      await reloadForRead(chrome, tab);
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      const current = await chrome.tabs.get(targetTabId);
+      if (current.url !== tab.url || current.pendingUrl || current.status !== 'complete') throw new Error('读取期间页面已切换，请重试');
+    }
+    if (job?.type === 'jiangsu-hourly' && job.refreshPage !== false) {
+      if (new URL(tab.url).origin !== 'http://61.155.4.60:18080' || /[/#](login|signin)([/?#]|$)/i.test(tab.url)) throw new Error('江苏大气站页面已切换，请重新验证');
+      await reloadForRead(chrome, tab);
+    }
     attached = await debuggerSession.acquire(targetTabId);
     const flight = job?.type?.startsWith('flight-');
+    const photoJob = job?.type === 'flight-dji-image';
     const expression = job?.type === "dji-weather" ? `(${collectDjiWeather.toString()})()` : flight ? `(${(job.type.startsWith('flight-dji') ? djiReport : airinsReport).toString()})(${JSON.stringify(job)}, ${djiPhotoPresentation.toString()})` : null;
     const response = await evaluateBackgroundRead(chrome.debugger, targetTabId, {
-      expression: (job?.type === "site-health" ? `Promise.race([(${checkSiteHealth.toString()})((${findJiangsuApi.toString()})), new Promise(resolve => setTimeout(() => resolve({url:location.href,state:"error",message:"验证超时，请检查网络后重试"}), 15000))])` : expression) || (job?.type === "jiangsu-hourly" ? `Promise.race([(${queryJiangsuHourly.toString()})(${JSON.stringify(job.startTime)}, ${JSON.stringify(job.endTime)}, (${findJiangsuApi.toString()})), new Promise((_, reject) => setTimeout(() => reject(new Error("江苏大气站查询超时")), 35000))])` : `(${pageSnapshot.toString()})()`), awaitPromise: true, returnByValue: true,
+      expression: (job?.type === "site-health" ? `Promise.race([(${checkSiteHealth.toString()})((${findJiangsuApi.toString()})), new Promise(resolve => setTimeout(() => resolve({url:location.href,state:"error",message:"验证超时，请检查网络后重试"}), 15000))])` : expression) || (job?.type === "jiangsu-hourly" ? `Promise.race([(${queryJiangsuHourly.toString()})(${JSON.stringify(job.startTime)}, ${JSON.stringify(job.endTime)}, (${findJiangsuApi.toString()})), new Promise((_, reject) => setTimeout(() => reject(new Error("江苏大气站查询超时")), 35000))])` : `(${pageSnapshot.toString()})()`), awaitPromise: true, returnByValue: !photoJob,
     }, job?.type === 'dji-weather' ? WEATHER_READ_TIMEOUT_MS : job?.type === 'site-health' ? 20000 : 80000);
-    const data = evaluationValue(response);
+    if (photoJob) photoObjectId = response.result?.objectId;
+    const data = photoObjectId && !response.exceptionDetails
+      ? await callPhoto(function () { const {blob, ...metadata} = this; return metadata; })
+      : evaluationValue(response);
     const current = await chrome.tabs.get(targetTabId);
-    if (!allowedUrl(data.url) || current.url !== data.url || new URL(data.url).origin !== new URL(tab.url).origin) throw new Error("采集期间页面发生跳转，请重试");
+    // The owned HistoryCloud tab drops its mission query once the route mounts.
+    const samePage = airChartTab
+      ? [tab.url, data.url, current.url].every(url => airinsHistoryRouteMatches(url, job.missionId))
+      : current.url === data.url;
+    if (!allowedUrl(data.url) || !samePage || new URL(data.url).origin !== new URL(tab.url).origin) throw new Error("采集期间页面发生跳转，请重试");
     if (["site-health", "dji-weather"].includes(job?.type)) return data;
     if (flight) {
       if (airChartTab) {
@@ -212,18 +240,34 @@ async function captureOnce(tabId, job) {
           // A hidden Chrome tab does not paint the expanded chart. Activate
           // only the page this job created, then restore the operator's tab.
           if (!previousTab || previousTab.id !== targetTabId) await tabsCall(chrome.tabs.update(targetTabId, {active:true}));
+          // Expanding the curve closes the mission detail cards used to select the map layer.
+          const map = await captureAirinsMap(chrome.debugger, targetTabId, data.missionId, data.points);
           data.chart = await captureAirinsChart(chrome.debugger, targetTabId, data);
-          data.chart.map = await captureAirinsMap(chrome.debugger, targetTabId, data.missionId);
+          data.chart.map = job.chunkMapOriginal
+            ? await sendAirinsMap(map, (offset, chunk) => post('image-chunk', { id: job.id, offset, chunk }))
+            : { ...map, dataUrl: map.originalDataUrl }; // Older clients require both fields.
         } finally {
           if (previousTab && previousTab.id !== targetTabId) await tabsCall(chrome.tabs.update(previousTab.id, {active:true}));
         }
-        if ((await chrome.tabs.get(targetTabId)).url !== data.url) throw new Error('可飞截图期间页面发生跳转');
+        if (!airinsHistoryRouteMatches((await chrome.tabs.get(targetTabId)).url, job.missionId)) throw new Error('可飞截图期间页面发生跳转');
       }
-      if (job.type === 'flight-dji-image' && !data.dataUrl) throw new Error('未取得照片原图，请关闭照片预览后重试；若持续失败，请更新司空适配器');
-      if (job.type === 'flight-dji-image') {
+      if (photoJob) {
         if (!data.capturePlan) throw new Error('未核对照片标注，未保存不完整图片');
         data.presentation = await captureDjiPresentation(chrome.debugger, targetTabId, {name: job.name}, data.capturePlan, djiPhotoPresentation);
         delete data.capturePlan;
+        // Whole base64 triples let the client concatenate chunks without re-encoding.
+        const chunkSize = 3 * 1024 * 1024;
+        for (let offset = 0; offset < data.byteLength; offset += chunkSize) {
+          const chunk = await callPhoto(function (start, size) {
+            return new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(reader.result.split(',')[1]);
+              reader.onerror = () => reject(new Error('读取司空照片分块失败'));
+              reader.readAsDataURL(this.blob.slice(start, start + size));
+            });
+          }, [offset, chunkSize]);
+          await post('photo-chunk', {id: job.id, offset: offset / 3 * 4, chunk});
+        }
         if ((await chrome.tabs.get(targetTabId)).url !== data.url) throw new Error('照片合成期间页面发生跳转，请重试');
       }
       if (new TextEncoder().encode(JSON.stringify(data)).length > 66000000) throw new Error('巡飞资料超过单次传输限制');
@@ -235,6 +279,7 @@ async function captureOnce(tabId, job) {
     if (!data.text && data.tables.length === 0) throw new Error("页面没有可采集的正文或表格；请登录并打开具体业务页面");
     return data;
   } finally {
+    if (photoObjectId) await chrome.debugger.sendCommand({tabId: targetTabId}, 'Runtime.releaseObject', {objectId: photoObjectId}).catch(() => {});
     try { await debuggerSession.release(targetTabId, attached); }
     finally {
       if (airChartTab) {
@@ -399,7 +444,8 @@ async function openAirinsRealtime(job) {
   } else if (!tab.url.startsWith(REALTIME_URL)) {
     tab = await chrome.tabs.update(tab.id, { url: REALTIME_URL, active: true });
   } else {
-    await chrome.tabs.update(tab.id, { active: true });
+    await reloadForRead(chrome, tab);
+    tab = await chrome.tabs.update(tab.id, { active: true });
   }
   await chrome.windows.update(tab.windowId, { focused: true });
   const deadline = Date.now() + 20000;
@@ -411,7 +457,7 @@ async function openAirinsRealtime(job) {
   const attached = await debuggerSession.acquire(tab.id);
   try {
     const response = await chrome.debugger.sendCommand({ tabId: tab.id }, 'Runtime.evaluate', {
-      expression: `(${selectAirinsPm25.toString()})()`, awaitPromise: true, returnByValue: true,
+      expression: `(${selectAirinsPm25.toString()})(${JSON.stringify(tab.url)})`, awaitPromise: true, returnByValue: true,
     });
     const result = response?.result?.value;
     return { opened: true, selected: !!result?.selected, label: result?.label || null, url: tab.url };
@@ -459,7 +505,7 @@ async function syncDjiTasks(job) {
     const response = await evaluateBackgroundRead(chrome.debugger, tab.id, {
       expression: `(async () => { await (${waitForTaskList.toString()})(${JSON.stringify(tab.url)}); return (${readDjiTasks.toString()})(${JSON.stringify(tab.url)}, ${JSON.stringify({ cursor: job.cursor, includeHistory: job.includeHistory })}); })()`,
       awaitPromise: true, returnByValue: true,
-    }, Math.max(1000, Math.min(25000, 30000 - (Date.now() - started))));
+    }, Math.max(1000, Math.min(35000, 60000 - (Date.now() - started))));
     result = evaluationValue(response);
     if ((await chrome.tabs.get(tab.id)).url !== tab.url || result.url !== PLAN_URL) throw new Error('司空任务同步期间页面已切换');
   } finally { await debuggerSession.release(tab.id, attached); }
@@ -549,7 +595,7 @@ async function heartbeat() {
   try {
     const tabs = await bridgeTabs();
     await debuggerSession.maintain(tabs);
-    const response = await post("heartbeat", { version: chrome.runtime.getManifest().version, tabs, singleJob: true, parallelReports: true, parallelReads: true, busy: readScheduler.busy() });
+    const response = await post("heartbeat", { version: chrome.runtime.getManifest().version, tabs, singleJob: true, busy: readScheduler.active() });
     lastClientContact = Date.now();
     if (response.parallelReadsSupported) {
       readScheduler.dispatch(response.jobs || []);
@@ -598,7 +644,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "desktop-heartbeat") void heartbeat();
   if (alarm.name === SWEEP_ALARM) void cleanupExpiredReportTabs().then(() => tabJanitor.sweep()).catch(() => {});
 });
-chrome.tabs.onUpdated.addListener((_id, change) => { if (change.status || change.url) void heartbeat(); });
+// The periodic bridge heartbeat coalesces tab changes during page loads.
 chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     for (const [key, current] of reportTabs) {
@@ -607,14 +653,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       await chrome.storage.local.remove(REPORT_TAB_PREFIX + key).catch(() => {});
     }
   })();
-  void heartbeat();
 });
 chrome.debugger.onDetach.addListener((source, reason) => { if (source.tabId !== undefined) debuggerSession.detached(source.tabId, reason); });
 chrome.action.onClicked.addListener(() => { debuggerSession.resume(); void heartbeat(); });
 // Only the extension's own pages can request status. Content scripts cannot request arbitrary CDP evaluation.
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return false;
-  if (message?.type === "page.ready") { void heartbeat(); respond({ ok: true }); }
+  if (message?.type === "page.ready") { respond({ ok: true }); }
   else if (message?.type === "bridge.status") { respond({ ok: true, capturing: capturing || activeReportCaptures > 0 || readScheduler.active() }); }
   else if (message?.type === 'flight.review.cancel' && sender.tab?.id) {
     if (!/^[a-f0-9-]{36}$/.test(message.eventId || '') || sender.url !== `${PLAN_URL}/create-plan`) {
@@ -636,5 +681,5 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   else respond({ ok: false, error: "Unsupported message" });
   return false;
 });
-setInterval(() => void heartbeat(), 5000);
+setInterval(() => void heartbeat(), 15000);
 start();

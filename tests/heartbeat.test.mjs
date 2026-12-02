@@ -112,28 +112,19 @@ test('a frozen background read expires while heartbeats continue, then the next 
 });
 
 
-test('new protocol polls and completes bounded reads while a serial browser job is still running', async () => {
-  const held = deferred(), entered = deferred();
-  const completed = [], executed = [];
+test('requests one job at a time and renews without claiming while a read is active', async () => {
+  const held = deferred(), entered = deferred(), completed = deferred();
   let claims = 0;
   const run = fixture(async (path, body) => {
-    if (path === 'complete') { completed.push(body.id); return {}; }
-    assert.equal(body.parallelReads, true);
+    if (path === 'complete') { completed.resolve(); return {}; }
+    assert.equal(body.singleJob, true);
+    assert.ok(!body.parallelReads && !body.parallelReports);
+    if (body.busy) return { jobs: [] };
     claims++;
-    if (claims === 1) return { parallelReadsSupported: true, jobs: [{ id: 'serial', type: 'flight-missions', tabId: 1 }] };
-    assert.equal(body.busy, !completed.includes('serial'));
-    return { parallelReadsSupported: true, jobs: claims === 2 ? Array.from({ length: 40 }, (_, i) => ({ id: i, tabId: i + 2, type: 'capture' })) : [] };
-  }, async id => {
-    executed.push(id);
-    if (id === 1) { entered.resolve(); await held.promise; }
-    return {};
-  });
+    return { parallelReadsSupported: true, jobs: claims === 1 ? [{ id: 'read', type: 'capture', tabId: 1 }] : [] };
+  }, async () => { entered.resolve(); await held.promise; return {}; });
   await run(); await entered.promise;
   await run();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(executed.length, 4);
-  assert.equal(completed.length, 3);
-  held.resolve();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(completed.length, 4);
+  assert.equal(claims, 1);
+  held.resolve(); await completed.promise;
 });

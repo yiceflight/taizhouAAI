@@ -46,6 +46,30 @@ test('binds exact full photo, retains temperatures and leaves pixel-ratio calibr
   f.document.querySelector('.photo-name').textContent='other';
   await assert.rejects(f.run(),/当前文件/);
 });
+test('binds the two FlightHub spherical originals to their named empty-tag previews', async () => {
+  for (const stem of ['DJI_20261201225108_0001_V', 'DJI_20261201230154_0001_V']) {
+    const f = fixture();
+    const area = f.document.querySelector('.show-area');
+    area.innerHTML = `<div class="detail-content"><div class="krpano-wrapper"><canvas></canvas></div></div>
+      <div class="detail-desc"><div class="column"><span class="name">照片名称</span><span class="desc">${stem}</span></div>
+      <div class="column"><span class="name">媒体类型</span><span class="desc">全景图_1X</span></div>
+      <div class="column"><span class="name">照片分辨率</span><span class="desc">14400 x 7200</span></div></div>
+      <div class="detail-desc-tag-row"><!-- empty --></div>`;
+    for (const el of area.querySelectorAll('*')) el.getClientRects = () => [{}];
+    const photo = {name:stem + '.jpeg', width:14400, height:7200};
+    const plan = await f.run(photo);
+    assert.equal(plan.method, 'dji-panorama-original-v1');
+    assert.equal(plan.annotationCount, 0);
+    assert.equal((await f.run({...photo, phase:'inspect'})).signature, plan.signature);
+    await assert.rejects(f.run({...photo, name:'other.jpeg'}), /不匹配/);
+    await assert.rejects(f.run({...photo, width:1280}), /尺寸/);
+    const tags = area.querySelector('.detail-desc-tag-row');
+    tags.innerHTML = '<span class="tag-sum">1</span>';
+    await assert.rejects(f.run(photo), /标注/);
+    tags.remove();
+    await assert.rejects(f.run(photo), /标注/);
+  }
+});
 test('rejects missing counts, hidden markers and unloaded or zoomed images', async () => {
   for (const [change, error] of [
     [f=>f.document.querySelector('.detail-desc-tag-row').remove(),/标注数量/],

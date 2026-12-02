@@ -69,12 +69,12 @@ mockIPC(async (command, payload) => {
 });
 const controls=document.getElementById('fixture-controls')!;
 controls.style.cssText='height:40px;background:#392f55;color:white;display:flex;align-items:center;gap:14px;padding:0 18px;font:13px sans-serif';
-controls.innerHTML='<strong>UI 场景测试 · 模拟数据，非真实运行状态</strong><label>场景 <select aria-label="测试场景" style="width:180px;padding:3px"><option value="missing">插件未连接</option><option value="login">司空登录失效</option><option value="ready">全部验证通过</option><option value="normal">正常监测</option><option value="stale">旧数据与暂无数据</option><option value="task">待人工确认</option><option value="countdown">自动起飞倒计时</option><option value="uncertain">提交结果待核查</option></select></label>';
+controls.innerHTML='<strong>UI 场景测试 · 模拟数据，非真实运行状态</strong><label>场景 <select aria-label="测试场景" style="width:180px;padding:3px"><option value="missing">插件未连接</option><option value="login">司空登录失效</option><option value="ready">全部验证通过</option><option value="normal">正常监测</option><option value="stale">旧数据与暂无数据</option><option value="task">填写演练完成</option><option value="countdown">自动起飞倒计时</option><option value="uncertain">提交结果待核查</option></select></label>';
 const root=createRoot(document.getElementById('root')!);
 function render(){root.render(<App key={scenario}/>);}
 controls.querySelector('select')!.addEventListener('change',e=>{scenario=(e.target as HTMLSelectElement).value;started=['normal','stale','task','countdown','uncertain'].includes(scenario);
   flightEvent=['task','countdown','uncertain'].includes(scenario)?{id:'fixture-event',observedAt:date(now.getTime()),potassium:1.2,name:'演示巡查任务',status:scenario==='task'?'ready':scenario,error:null,preview:scenario==='task',source:'auto',launchAt:scenario==='countdown'?Date.now()+180000:null}:null;
-  if(scenario==='countdown')settings={...settings,takeoffDelayMinutes:3,requireManualConfirmation:false};
+  if(scenario==='countdown')settings={...settings,takeoffDelayMinutes:3};
   render();});
 const style=document.createElement('style');style.textContent='.app-shell{height:calc(100dvh - 40px)}';document.head.append(style);
 render();

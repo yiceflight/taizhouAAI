@@ -1,6 +1,6 @@
 //! The original remains the source of EXIF and review identity. A separately
 //! captured FlightHub rendering is used only for presentation and DOCX media.
-use super::{decode_image, decode_presentation_image, evidence, image_dimensions, Photo};
+use super::{decode_photo, decode_presentation_image, evidence, image_dimensions, Photo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
@@ -32,7 +32,7 @@ impl Photo {
     pub fn decode_display_image(&self) -> Result<(Vec<u8>, &'static str), String> {
         match self.presentation.as_ref().and_then(|p| p.data_url.as_deref()) {
             Some(url) => decode_presentation_image(url),
-            None => decode_image(&self.data_url),
+            None => decode_photo(&self.data_url),
         }
     }
 
@@ -51,9 +51,12 @@ impl Photo {
                 Ok(())
             };
         };
-        let (original, _) = decode_image(&self.data_url)?;
+        let (original, _) = decode_photo(&self.data_url)?;
         let (width, height) = image_dimensions(&original)?;
         let valid_geometry = match p.method.as_str() {
+            "dji-panorama-original-v1" => {
+                p.annotation_count == 0 && p.image_rect.is_none() && (p.width, p.height) == (width, height)
+            }
             "dji-viewer-capture-v1" => {
                 p.image_rect.is_none() && (p.width, p.height) == (width, height)
             }
@@ -102,7 +105,7 @@ impl Photo {
 pub fn archive(photos: &[Photo], root: &Path) -> Result<(), String> {
     let mut manifest: Vec<Value> = vec![];
     for (i, photo) in photos.iter().enumerate() {
-        let (original, ext) = decode_image(&photo.data_url)?;
+        let (original, ext) = decode_photo(&photo.data_url)?;
         let original_file = format!("photo-{}.{ext}", i + 1);
         fs::write(root.join(&original_file), &original).map_err(|e| e.to_string())?;
         let mut item = json!({"name": photo.name, "originalFile": original_file,
@@ -133,7 +136,7 @@ pub fn archive(photos: &[Photo], root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        persist,
+        decode_image, persist,
         tests::{sample, PNG},
         validate, Collected,
     };
@@ -176,9 +179,8 @@ mod tests {
         data
     }
     #[test]
-    fn large_lossless_presentation_validates_archives_and_embeds_without_relaxing_original_limit() {
+    fn large_photos_archive_at_original_size_and_embed_at_word_width() {
         let mut data = annotated();
-        data.photos[0].data_url = image(30, 2048, 2048);
         let mut bytes = vec![];
         {
             let mut encoder = png::Encoder::new(&mut bytes, 2048, 2048);
@@ -189,7 +191,7 @@ mod tests {
         }
         assert!(bytes.len() > 12_000_000);
         let url = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
-        assert!(decode_image(&url).is_err());
+        data.photos[0].data_url = url.clone();
         let p = data.photos[0].presentation.as_mut().unwrap();
         p.width = 2048;
         p.height = 2048;
@@ -198,12 +200,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let summary = persist(root.path(), &data, &[PNG.into(), PNG.into()], false).unwrap();
         let dir = Path::new(&summary.path).parent().unwrap();
+        assert_eq!(fs::read(dir.join("photo-1.png")).unwrap(), bytes);
         assert_eq!(fs::read(dir.join("photo-1-annotated.png")).unwrap(), bytes);
         let mut zip = zip::ZipArchive::new(Cursor::new(fs::read(&summary.path).unwrap())).unwrap();
         let mut embedded = vec![];
-        zip.by_name("word/media/flight-1000.jpeg").unwrap().read_to_end(&mut embedded).unwrap();
+        let name = zip.file_names().find(|name| name.starts_with("word/media/flight-1000.")).unwrap().to_owned();
+        zip.by_name(&name).unwrap().read_to_end(&mut embedded).unwrap();
         assert!(embedded.len() < bytes.len());
-        assert_eq!(image_dimensions(&embedded).unwrap(), (2048, 2048));
+        assert_eq!(image_dimensions(&embedded).unwrap(), (1600, 1600));
         let too_large = format!("data:image/png;base64,{}", "A".repeat(48_000_004));
         assert!(decode_presentation_image(&too_large).unwrap_err().contains("36 MB"));
     }

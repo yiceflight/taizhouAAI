@@ -542,6 +542,19 @@ fn recover(db: &Connection) -> Result<(), String> {
         }
     }
     if let Some(mut event) = current(db)? {
+        if event.status == "flight_error" && trackable(&event) {
+            // Earlier clients retained these exact FlightHub receipts as open tasks.
+            let outcome = match event.error.as_deref() {
+                Some("司空显示任务执行失败，请核查飞行记录。") => Some("执行失败"),
+                Some("司空显示任务执行终止，请核查飞行记录。") => Some("执行终止"),
+                _ => None,
+            };
+            if let Some(status) = outcome {
+                let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+                archive_platform_outcome(&tx, &mut event, status, None)?;
+                return tx.commit().map_err(|e| e.to_string());
+            }
+        }
         if event.retry_at.is_some() && (event.resolved_at.is_some() || terminal(&event)) {
             event.retry_at = None;
             return save(db, &event);
@@ -846,6 +859,9 @@ fn observe_with_weather(
         }
     }
     if !potassium_exceeded && !pm25_exceeded {
+        if waiting.as_deref() == Some(&time) {
+            hourly_log::decision(&tx, &time, "指标已恢复，结束等待", assessment(reading, &settings))?;
+        }
         put(&tx, "flight_waiting_hour", "")?;
         put(&tx, "flight_episode", "")?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -1527,7 +1543,8 @@ fn fail(
     save(&db, event)
 }
 fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Result<(), String> {
-    let Some(mut event) = current(db)? else {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let Some(mut event) = current(&tx)? else {
         return Ok(());
     };
     if event.id != id || event.name != name || !trackable(&event) {
@@ -1548,7 +1565,11 @@ fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Res
             event.status = "completed".into();
             event.error = None;
         }
-        "部分执行" | "执行失败" | "执行终止" => {
+        "执行失败" | "执行终止" => {
+            archive_platform_outcome(&tx, &mut event, status, None)?;
+            return tx.commit().map_err(|e| e.to_string());
+        }
+        "部分执行" => {
             event.status = "flight_error".into();
             event.error = Some(format!("司空显示任务{status}，请核查飞行记录。"));
         }
@@ -1563,35 +1584,46 @@ fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Res
         }
         _ => return Ok(()),
     }
-    save(db, &event)
+    save(&tx, &event)?;
+    tx.commit().map_err(|e| e.to_string())
 }
-// A validated, uniquely matched actual end receipt releases the local slot.
-// Media uploads and a partial outcome remain in history; neither keeps a flight active.
-pub(crate) fn reconcile_ended_tasks(db: &Connection, tasks: &[crate::flight_report::DjiTask]) -> Result<(), String> {
-    let Some(mut event) = current(db)?.filter(|e| trackable(e)) else { return Ok(()); };
-    let matches: Vec<_> = tasks.iter().filter(|task| task.mission.mission_name == event.name).collect();
-    if matches.len() != 1 { return Ok(()); }
-    let task = matches[0];
-    if task.actual_time_missing || task.mission.start_time <= 0
-        || task.mission.end_time <= task.mission.start_time
-        || task.mission.end_time > chrono::Utc::now().timestamp_millis()
-        || !matches!(task.status.as_str(), "执行成功" | "部分执行" | "执行失败" | "执行终止") {
-        return Ok(());
-    }
-    event.status = if task.status == "执行成功" { "completed" } else { "flight_error" }.into();
-    event.error = if task.status == "执行成功" { None } else {
-        Some(format!("司空任务已结束：{}{}", task.status,
-            task.partial_reason.as_deref().filter(|s| !s.trim().is_empty()).map(|s| format!("；{s}")).unwrap_or_default()))
+// Called in the same transaction that matches the receipt to the current task.
+fn archive_platform_outcome(db: &Connection, event: &mut Event, status: &str, reason: Option<&str>) -> Result<(), String> {
+    event.status = if status == "执行成功" { "completed" } else { "flight_error" }.into();
+    event.error = if status == "执行成功" { None } else {
+        Some(format!("司空任务已结束：{status}{}",
+            reason.filter(|s| !s.trim().is_empty()).map(|s| format!("；{s}")).unwrap_or_default()))
     };
-    event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
-    event.status_check_error = None;
-    archive(db, &event)?;
-    // Preserve the handled episode so releasing the slot cannot replay this alert.
+    event.retry_at = None;
+    event.launch_at = None;
+    archive(db, event)?;
     if setting(db, "flight_episode")?.is_none_or(|s| s.is_empty()) {
         put(db, "flight_episode", event.source_hour.as_deref().unwrap_or(&event.observed_at))?;
     }
     db.execute("DELETE FROM monitor_settings WHERE key='flight_event'", []).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub(crate) fn reconcile_ended_tasks(db: &Connection, tasks: &[crate::flight_report::DjiTask]) -> Result<(), String> {
+    let Some(mut event) = current(db)?.filter(|e| trackable(e)) else { return Ok(()); };
+    let matches: Vec<_> = tasks.iter().filter(|task| task.mission.mission_name == event.name).collect();
+    if matches.len() != 1 { return Ok(()); }
+    let task = matches[0];
+    if !matches!(task.status.as_str(), "执行成功" | "部分执行" | "执行失败" | "执行终止") {
+        return Ok(());
+    }
+    if task.actual_time_missing {
+        // A failed execution in FlightHub's ended-task API may have no actual flight window.
+        if task.status == "执行成功" || task.task_id.is_none() {
+            return Ok(());
+        }
+    } else if task.mission.start_time <= 0 || task.mission.end_time <= task.mission.start_time
+        || task.mission.end_time > chrono::Utc::now().timestamp_millis() {
+        return Ok(());
+    }
+    event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
+    event.status_check_error = None;
+    archive_platform_outcome(db, &mut event, &task.status, task.partial_reason.as_deref())
 }
 
 // Enrichment is independent of the flight state machine: completed flights
@@ -1718,13 +1750,9 @@ fn watch_target(db: &Connection, expected_id: Option<&str>, at: chrono::DateTime
     };
     let enrich = |event: &Event| needs_flight_time(event, now_ms) && from_today(event);
     if let Some(event) = current {
-        // An unresolved flight can span midnight. Only skip named searches
-        // for an older failure when FlightHub has explicitly reported its end.
-        let ended_failure = event.status == "flight_error" && event.error.as_deref().is_some_and(|reason| {
-            matches!(reason, "司空显示任务部分执行，请核查飞行记录。" | "司空显示任务执行失败，请核查飞行记录。"
-                | "司空显示任务执行终止，请核查飞行记录。") || reason.starts_with("司空任务已结束：")
-        });
-        if (trackable(&event) && (!ended_failure || from_today(&event))) || enrich(&event) {
+        let partial = event.status == "flight_error"
+            && event.error.as_deref() == Some("司空显示任务部分执行，请核查飞行记录。");
+        if (trackable(&event) && (!partial || from_today(&event))) || enrich(&event) {
             return Ok(Some(event));
         }
     }
@@ -2632,13 +2660,13 @@ mod tests {
     }
 
     #[test]
-    fn old_confirmed_ended_failures_skip_polling_but_open_or_uncertain_flights_stay_tracked() {
+    fn old_partial_outcomes_skip_polling_but_open_or_uncertain_flights_stay_tracked() {
         let db = db();
         let at = chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00+08:00").unwrap().to_utc();
         let mut event = new_event("2026-11-29 07:00:00".into(), Some(2.0), false);
         event.status = "submitted".into();
         save(&db, &event).unwrap();
-        apply_observation(&db, &event.id, &event.name, "执行失败").unwrap();
+        apply_observation(&db, &event.id, &event.name, "部分执行").unwrap();
         assert!(watch_target(&db, None, at).unwrap().is_none());
         assert!(trackable(&current(&db).unwrap().unwrap()));
         assert_eq!(watch_target(&db, Some(&event.id), at).unwrap().unwrap().id, event.id);
@@ -2829,6 +2857,94 @@ mod tests {
         let next = observe(&mut db, at, true).unwrap().unwrap();
         assert_eq!(next.source_hour.as_deref(), Some(hour));
         assert!(observe(&mut db, at, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn confirmed_flight_failure_releases_slot_for_the_next_hour() {
+        let first = "2026-12-02 14:00:00";
+        let second = "2026-12-02 15:00:00";
+        let at = parse(second).unwrap();
+        for reading_arrived_before_failure in [false, true] {
+            for (pm25, should_dispatch) in [(73., true), (40., false)] {
+                let mut db = db();
+                reading_pm25(&db, first, Some(72.));
+                let mut old = observe(&mut db, parse(first).unwrap(), true).unwrap().unwrap();
+                old.status = "submitted".into();
+                save(&db, &old).unwrap();
+
+                if reading_arrived_before_failure {
+                    reading_pm25(&db, second, Some(73.));
+                    assert!(observe(&mut db, at, true).unwrap().is_none());
+                    assert_eq!(setting(&db, "flight_waiting_hour").unwrap().as_deref(), Some(second));
+                }
+                apply_observation(&db, &old.id, &old.name, "执行失败").unwrap();
+                assert!(current(&db).unwrap().is_none());
+                let archived: Event = serde_json::from_str(
+                    &setting(&db, &format!("flight_history:{}", old.id)).unwrap().unwrap(),
+                ).unwrap();
+                assert_eq!(archived.status, "flight_error");
+                assert!(archived.error.unwrap().contains("执行失败"));
+                assert!(submitted_for_hour(&db, first).unwrap());
+                let outcome: String = db.query_row(
+                    "SELECT title FROM hourly_dispositions WHERE hour=?1 AND subject=?2 ORDER BY id DESC LIMIT 1",
+                    [first, &old.id], |row| row.get(0),
+                ).unwrap();
+                assert!(outcome.ends_with("执飞异常 · 任务已结束"));
+
+                if !reading_arrived_before_failure {
+                    reading_pm25(&db, first, Some(74.));
+                    assert!(observe(&mut db, parse(first).unwrap(), true).unwrap().is_none());
+                }
+                reading_pm25(&db, second, Some(pm25));
+                let next = observe(&mut db, at, true).unwrap();
+                assert_eq!(next.as_ref().and_then(|e| e.source_hour.as_deref()), should_dispatch.then_some(second));
+                if let Some(event) = &next {
+                    assert_eq!(event.status, "countdown");
+                    assert_eq!(event.pm25, Some(pm25));
+                } else if reading_arrived_before_failure {
+                    let decision: String = db.query_row(
+                        "SELECT title FROM hourly_dispositions WHERE hour=? AND subject='evaluation' ORDER BY id DESC LIMIT 1",
+                        [second], |row| row.get(0),
+                    ).unwrap();
+                    assert_eq!(decision, "指标已恢复，结束等待");
+                }
+                // A repeated platform receipt for the old task may arrive after dispatch.
+                apply_observation(&db, &old.id, &old.name, "执行失败").unwrap();
+                assert!(observe(&mut db, at, true).unwrap().is_none());
+                assert_eq!(current(&db).unwrap().map(|e| e.id), next.map(|e| e.id));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_releases_only_a_confirmed_flight_failure_and_resumes_the_waiting_hour() {
+        let first = "2026-12-02 14:00:00";
+        let second = "2026-12-02 15:00:00";
+        let at = parse(second).unwrap();
+        for (receipt, confirmed) in [
+            ("司空显示任务执行失败，请核查飞行记录。", true),
+            ("任务状态查询失败，待核查", false),
+        ] {
+            let mut db = db();
+            let mut old = new_event(first.into(), None, false);
+            old.status = "submitted".into();
+            save(&db, &old).unwrap();
+            reading_pm25(&db, second, Some(73.));
+            assert!(observe(&mut db, at, true).unwrap().is_none());
+            assert_eq!(setting(&db, "flight_waiting_hour").unwrap().as_deref(), Some(second));
+            old.status = "flight_error".into();
+            old.error = Some(receipt.into());
+            save(&db, &old).unwrap();
+
+            recover(&db).unwrap();
+            recover(&db).unwrap();
+            assert_eq!(current(&db).unwrap().is_none(), confirmed);
+            assert_eq!(setting(&db, &format!("flight_history:{}", old.id)).unwrap().is_some(), confirmed);
+            assert!(submitted_for_hour(&db, first).unwrap());
+            let next = observe(&mut db, at, true).unwrap();
+            assert_eq!(next.as_ref().and_then(|e| e.source_hour.as_deref()), confirmed.then_some(second));
+            assert!(observe(&mut db, at, true).unwrap().is_none());
+        }
     }
 
     #[test]

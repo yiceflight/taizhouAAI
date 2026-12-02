@@ -355,7 +355,7 @@ describe('task-owned reports', () => {
     expect(document.querySelector('dialog')?.textContent).toContain('暂无可飞数据');
     await click('自动匹配并读取资料');
     expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', { request: { djiSession: 'fixture', djiTabId: 2, mediaKey: `mission-${second.startTime}-${second.endTime}`, withoutAirData: true, localEventId: null, mission: second } });
-    expect(document.querySelector('dialog')?.textContent).toContain('报告对应内容留空');
+    expect(document.querySelector('dialog')?.textContent).toContain('报告省略可飞监测章节');
     expect(document.querySelector('dialog')?.textContent).not.toContain('全部为 0');
     await click('生成并保存 Word 快报');
     expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ charts: ['', ''], data: expect.objectContaining({ withoutAirData: true }) }));

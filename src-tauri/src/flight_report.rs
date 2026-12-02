@@ -267,7 +267,6 @@ fn channel_stat(data: &Collected, name: &str, maximum: bool) -> String {
 const AIR_METRICS: [&str; 5] = ["pm25", "pm10", "so2", "no2", "co"];
 fn air_peak_indices(data: &Collected) -> [Option<usize>; 5] {
     AIR_METRICS.map(|name| {
-        if data.without_air_data { return None; }
         data.air.points.iter().enumerate()
             .filter(|(_, p)| during_flight(&data.mission, p))
             .filter_map(|(i, p)| air_value(&data.air, name, i)
@@ -279,7 +278,6 @@ fn air_peak_indices(data: &Collected) -> [Option<usize>; 5] {
 fn air_peak_rows(data: &Collected, peaks: &[Option<usize>; 5]) -> Vec<Vec<String>> {
     peaks.iter().enumerate().map(|(row, peak)| {
         let blank = "【 】".to_owned();
-        if data.without_air_data { return vec![blank; 8]; }
         let mut cells = vec![blank.clone(); 8];
         cells[0] = (row + 1).to_string();
         if let Some(index) = peak {
@@ -747,6 +745,10 @@ pub async fn sync_dji_report_tasks(
         }).to_string());
     }
     let result = response?;
+    // The ended-task sync can archive the current flight. Serialize that write
+    // with watcher receipts and scheduler updates after the browser read.
+    let flight = app.state::<crate::flight::Flight>();
+    let _gate = flight.gate.lock().unwrap();
     persist_dji_tasks(&mut database(&app)?, &result)
 }
 // Latest executions still refresh each minute. A completed historical sweep
@@ -1278,16 +1280,32 @@ fn image_xml(id: usize, width: i64, height: i64) -> String {
         r#"<w:p><w:pPr><w:jc w:val="center"/><w:keepNext/><w:spacing w:before="200" w:after="80"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="{width}" cy="{height}"/><wp:docPr id="{id}" name="Report image {id}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="image"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdFlight{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{width}" cy="{height}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
     )
 }
+fn paragraph_start(doc: &str, pos: usize) -> Result<usize, String> {
+    doc[..pos]
+        .rfind("<w:p>")
+        .max(doc[..pos].rfind("<w:p "))
+        .ok_or_else(|| "模板段落缺失".into())
+}
 fn block(doc: &mut String, key: &str, value: &str) -> Result<(), String> {
     let pos = doc
         .find(&format!("{{{{{key}}}}}"))
         .ok_or("模板占位符缺失")?;
-    let start = doc[..pos]
-        .rfind("<w:p>")
-        .max(doc[..pos].rfind("<w:p "))
-        .ok_or("模板段落缺失")?;
+    let start = paragraph_start(doc, pos)?;
     let end = pos + doc[pos..].find("</w:p>").ok_or("模板段落未结束")? + 6;
     doc.replace_range(start..end, value);
+    Ok(())
+}
+// The retained template puts the chapter number in its own Word run.
+// Work on the authored XML before inserting any flight or operator text.
+fn omit_air_chapter(doc: &mut String) -> Result<(), String> {
+    let air_title = doc.find("、可飞平台空气五参数数据").ok_or("模板可飞章节缺失")?;
+    let conclusion_title = doc[air_title..].find("、结论和").ok_or("模板结论章节缺失")? + air_title;
+    let air_start = paragraph_start(doc, air_title)?;
+    let conclusion_start = paragraph_start(doc, conclusion_title)?;
+    let number = doc[conclusion_start..conclusion_title].find(">五</w:t>")
+        .ok_or("模板结论章号缺失")? + conclusion_start + 1;
+    doc.replace_range(number..number + "五".len(), "四");
+    doc.replace_range(air_start..conclusion_start, "");
     Ok(())
 }
 fn photo_coordinate(f: &evidence::PhotoFacts) -> Option<String> {
@@ -1349,6 +1367,9 @@ fn build_docx(
     }
     let mut doc = String::from_utf8(parts.remove("word/document.xml").ok_or("模板正文缺失")?)
         .map_err(|e| e.to_string())?;
+    if data.without_air_data {
+        omit_air_chapter(&mut doc)?;
+    }
     remove_table_red(&mut doc);
     let caption = String::from_utf8(
         parts
@@ -1508,9 +1529,6 @@ fn build_docx(
                 photo_coordinate(f).map(|c| format!("；拍摄位置{c}")).unwrap_or_default()),
         ])
     }).collect::<Result<_, String>>()?;
-    let air_peaks = air_peak_indices(data);
-    let air_rows = air_peak_rows(data, &air_peaks);
-
     let warning = if stats.as_ref().is_some_and(|s| s.max == 0.0) {
         "本航次 PM2.5 有效数值全部为 0，请核查传感器状态；不能据此判断空气质量良好。"
     } else { "" };
@@ -1523,7 +1541,11 @@ fn build_docx(
         format!("{}{}", evidence.conclusion, sampling_summary)
     } else if stats.is_some() {
         format!("本次巡航抓拍图片{count}张，影像异常及污染成因待判读、核实。{sampling_summary}")
-    } else { blank.clone() }));
+    } else if photos.is_empty() {
+        "本次巡航未取得现场照片，无法通过影像判定现场异常。".into()
+    } else {
+        format!("本次巡航抓拍图片{count}张，记录高温疑似问题{issue_count}组。")
+    }));
     // Work recommendations are the approved fixed text in the Word template.
     let mut rels = String::from_utf8(
         parts
@@ -1655,12 +1677,15 @@ fn build_docx(
             rows
         },
     )?;
-    let bold_columns: Vec<_> = air_peaks.iter().enumerate().map(|(i, peak)| peak.map(|_| i + 3)).collect();
-    fill_table_emphasized(&mut doc, 2, &air_rows, &bold_columns)?;
+    if !data.without_air_data {
+        let peaks = air_peak_indices(data);
+        let bold_columns: Vec<_> = peaks.iter().enumerate().map(|(i, peak)| peak.map(|_| i + 3)).collect();
+        fill_table_emphasized(&mut doc, 2, &air_peak_rows(data, &peaks), &bold_columns)?;
+        block(&mut doc, "AIR_MAP", &air_map_xml)?;
+    }
     // Remove the distribution image and caption, including their template paragraph.
     block(&mut doc, "SECTION_PHOTOS", "")?;
     block(&mut doc, "PHOTOS", &photo_xml)?;
-    block(&mut doc, "AIR_MAP", &air_map_xml)?;
     block(&mut doc, "STATION_CHARTS", &station_xml)?;
     parts.insert("word/document.xml".into(), doc.into_bytes());
     parts.insert("word/_rels/document.xml.rels".into(), rels.into_bytes());
@@ -1766,7 +1791,7 @@ fn persist_flight_report(
             issue_number: Some(issue_number),
             point_count: data.air.points.len(),
             warning: if data.without_air_data {
-                "未收录可飞数据，报告对应位置留空".into()
+                "本报告未收录可飞采样数据".into()
             } else if stats.as_ref().is_some_and(|s| s.max == 0.0) {
                 "PM2.5 全部为 0，请核查传感器".into()
             } else {
@@ -2198,6 +2223,30 @@ mod tests {
         batch["tasks"] = json!([task]);
         assert!(persist_dji_tasks(&mut db, &batch).is_err());
         assert_eq!(read_dji_tasks(&db).unwrap().len(), 2);
+    }
+    #[test]
+    fn ended_failure_sync_releases_matching_flight_without_actual_times() {
+        let hour = "2026-12-02 14:00:00";
+        let name = "PM2.5超标巡查-20261202-14";
+        for status in ["执行失败", "执行终止", "部分执行"] {
+            let mut db = crate::monitoring::connect(Path::new(":memory:")).unwrap();
+            let id = Uuid::new_v4().to_string();
+            let current = json!({"id":id, "source":"auto", "observedAt":hour, "sourceHour":hour,
+                "name":name, "preview":false, "status":"submitted"});
+            crate::monitoring::put(&db, "flight_event", &current.to_string()).unwrap();
+            let batch = json!({"url":format!("https://fh.dji.com{PROJECT}#/plan"), "cursor":null,
+                "tasks":[{"taskId":Uuid::new_v4().to_string(), "plannedStartTime":1796191200000_i64,
+                    "mission":{"missionId":0, "missionName":name, "startTime":0, "endTime":0, "geoLocation":""},
+                    "actualTimeMissing":true, "mediaReady":false, "status":status}]});
+            persist_dji_tasks(&mut db, &batch).unwrap();
+            assert!(crate::monitoring::setting(&db, "flight_event").unwrap().is_none());
+            let archived = crate::monitoring::setting(&db, &format!("flight_history:{id}")).unwrap().unwrap();
+            let event: Value = serde_json::from_str(&archived).unwrap();
+            assert_eq!(event["error"], format!("司空任务已结束：{status}"));
+            assert_eq!(event["status"], "flight_error");
+            assert!(event["flightTime"].is_null());
+            assert_eq!(crate::monitoring::setting(&db, &format!("flight_submission:{hour}")).unwrap(), Some(id));
+        }
     }
     #[test]
     fn api_only_sync_preserves_descriptions_for_the_same_execution() {
@@ -2817,6 +2866,7 @@ mod tests {
             zip.by_name("word/document.xml").unwrap().read_to_string(&mut doc).unwrap();
             assert!(doc.contains(&format!("发现异常情况{expected}处")));
             assert!(doc.contains(&format!("高温疑似问题{expected}组")));
+            assert!(doc.contains(&format!("本次巡航抓拍图片14张，记录高温疑似问题{expected}组。")));
             assert!(!doc.contains("发现异常情况【】处"));
             fs::remove_dir_all(root).unwrap();
         }
@@ -2855,6 +2905,10 @@ mod tests {
                 assert!(doc.contains(required), "missing restored content: {required}");
             }
             assert_eq!(doc.contains("实际执飞时段内PM2.5最高值"), !without_air);
+            assert_eq!(doc.contains("、可飞平台空气五参数数据"), !without_air);
+            assert_eq!(doc.matches("</w:tbl>").count(), if without_air { 2 } else { 3 });
+            let conclusion = doc.split("</w:p>").find(|p| p.contains("、结论和")).unwrap();
+            assert!(conclusion.contains(if without_air { ">四</w:t>" } else { ">五</w:t>" }));
         }
     }
     #[test]
@@ -2915,7 +2969,7 @@ mod tests {
         assert!(validate(&data, data.mission.end_time).is_err());
     }
     #[test]
-    fn photo_only_docx_keeps_blank_air_slots_and_independent_history() {
+    fn photo_only_docx_omits_air_chapter_and_keeps_independent_history() {
         let data = photo_only_sample();
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir_all(&root).unwrap();
@@ -2936,8 +2990,10 @@ mod tests {
         assert!(!doc.contains("建议优先"));
         assert!(doc.contains("rIdFlight900") && doc.contains("rIdFlight901"));
         assert!(!doc.contains("rIdFlight1000"));
-        assert!(doc.contains("空气五参数监测数据"));
-        assert!(doc.contains("<w:tblGrid>"));
+        for removed in ["可飞平台", "灵嗅", "五参数", "表4", "缺测不补0", "rIdFlight950"] {
+            assert!(!doc.contains(removed), "unexpected Airins content: {removed}");
+        }
+        assert!(doc.contains("本次巡航未取得现场照片，无法通过影像判定现场异常。"));
         assert!(!doc.contains("巡飞监测记录"));
         assert_eq!(
             persist(&root, &data, &[String::new(), String::new()], false)
@@ -3259,8 +3315,6 @@ mod tests {
         assert_eq!(rows[2][5], "未取得");
         assert_eq!(rows[4][7], "缺测");
         assert_eq!(rows[3][6], "0.0");
-        d.without_air_data = true;
-        assert!(air_peak_rows(&d, &air_peak_indices(&d)).iter().flatten().all(|v| v == "【 】"));
     }
     #[test]
     fn channel_alignment_units_missing_and_zero_are_preserved() {

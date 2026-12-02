@@ -132,6 +132,9 @@ fn receipt(db: &Connection, event: &Event, at: Option<i64>) -> Result<(), String
         "flying" => "司空任务执行中",
         "paused" => "司空任务暂停",
         "completed" => "巡飞已完成",
+        "flight_error" if event.error.as_deref().is_some_and(|reason| reason.starts_with("司空任务已结束：")) => {
+            "执飞异常 · 任务已结束"
+        }
         "flight_error" => "执飞异常",
         "failed" if event.retry_at.is_some() => "准备失败，等待重试",
         "failed" => "准备失败，未发送起飞请求",

@@ -442,7 +442,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       if (!current()) return;
       if (task) { mediaBlocked.current.delete(task.key); setAutoStatus(state => ({ ...state, [task.key]: '' })); }
       if (!skipAir && missionSource.current !== key) { setMessage('任务页面已变化，请重新选择任务。'); return; }
-      setPreview(data); setMessage(skipAir && !withoutAirData ? '已查询对应时段的可飞历史任务，未找到匹配采样；五参数表将留空，请核对后生成报告。' : '资料读取完成，请核对后生成 Word 快报。');
+      setPreview(data); setMessage(skipAir && !withoutAirData ? '已查询该航次的可飞历史任务，未找到匹配采样。' : '资料读取完成，请核对后生成 Word 快报。');
     });
   };
   const save = () => { if (!preview) return; void run(async current => {
@@ -579,8 +579,8 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
           </div>
           <div className="report-material-row">
             <span className="report-material-label">可飞采样</span>
-            <div className="report-material-value"><strong>{(preview?.withoutAirData ?? withoutAirData) ? '暂无可飞数据 · 报告对应内容留空' : preview ? `已读取 ${preview.air.points.length} 个采样点` : selected.missionId ? '读取本次任务采样' : '按飞行时间查找可飞历史采样'}</strong><small>{(preview?.withoutAirData ?? withoutAirData) ? '五参数表对应内容留空，司空照片按模板收录' : '表4按实际执飞时段统计最高值和平均值，完整采样保留归档'}</small>
-              {!preview && <label className="checkbox-label"><input type="checkbox" checked={withoutAirData} disabled={busy} onChange={e => { setWithoutAirData(e.currentTarget.checked); setMessage(''); setError(''); }} />可飞数据暂不可用，相关内容留空</label>}
+            <div className="report-material-value"><strong>{(preview?.withoutAirData ?? withoutAirData) ? '暂无可飞数据 · 报告省略可飞监测章节' : preview ? `已读取 ${preview.air.points.length} 个采样点` : selected.missionId ? '读取本次任务采样' : '按飞行时间查找可飞历史采样'}</strong><small>{(preview?.withoutAirData ?? withoutAirData) ? '司空照片仍按模板收录' : '表4分别列出五项指标在实际执飞时段的峰值及同一时刻的读数'}</small>
+              {!preview && <label className="checkbox-label"><input type="checkbox" checked={withoutAirData} disabled={busy} onChange={e => { setWithoutAirData(e.currentTarget.checked); setMessage(''); setError(''); }} />省略可飞监测章节</label>}
             </div>
           </div>
         </section>

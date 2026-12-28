@@ -206,6 +206,15 @@ pub(crate) fn save_and_reconcile(
     at: chrono::NaiveDateTime,
 ) -> Result<(), String> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if setting(&tx, "flight_click_until")?.and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|end| end > (at - chrono::Duration::hours(8)).and_utc().timestamp_millis()) {
+        let before = read(&tx)?;
+        if before.no_fly_periods != settings.no_fly_periods
+            || before.potassium_enabled != settings.potassium_enabled || before.pm25_enabled != settings.pm25_enabled
+            || before.potassium_threshold != settings.potassium_threshold || before.pm25_threshold != settings.pm25_threshold {
+            return Err("起飞请求已交给浏览器，修改禁飞时间或触发阈值前请等待提交核查完成。".into());
+        }
+    }
     save(&tx, settings)?;
     crate::flight::reconcile_restriction(&tx, settings, at)?;
     tx.commit().map_err(|e| e.to_string())

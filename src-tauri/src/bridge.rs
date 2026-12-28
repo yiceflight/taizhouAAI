@@ -357,11 +357,12 @@ async fn heartbeat(
     // dispatched work and every other session alone, even on busy heartbeats.
     if owner == Some(WorkspaceOwner::Manual) {
         for (_, pending) in inner.pending.extract_if(|_, p|
-            p.session == input.session && !p.sent && report_read(&p.job)) {
-            pending.reject_before_dispatch(MANUAL_DRAFT_NOTICE.into());
+            p.session == input.session && !p.sent && (report_read(&p.job) || preflight_id(&p.job).is_some())) {
+            let reason = if report_read(&pending.job) { MANUAL_DRAFT_NOTICE } else { DRAFT_WAIT };
+            pending.reject_before_dispatch(reason.into());
         }
     }
-    for p in inner.pending.values_mut().filter(|p| p.session == input.session && !p.sent && preflight_id(&p.job).is_some()) {
+    for p in inner.pending.values_mut().filter(|p| p.session == input.session && !p.sent && launch_job(&p.job)) {
         if workspace_busy || owner.as_ref().is_some_and(|owner| !owner.allows(&p.job)) {
             p.job["queuedForWorkspace"] = json!(true);
         }
@@ -463,6 +464,24 @@ fn preflight_id(job: &Value) -> Option<&str> {
         _ => None,
     }
 }
+fn not_dispatched(event_id: &str, detail: String) -> Value {
+    json!({"status":"not_dispatched", "eventId":event_id, "submitted":false, "detail":detail})
+}
+const FLIGHT_PRIORITY: &str = "起飞任务正在等待司空工作页，自动报告将在下轮复用已缓存的照片。";
+const DRAFT_WAIT: &str = "司空工作页有人工草稿，请核查并保留需要的内容，返回计划列表后将重新检查起飞条件。";
+fn launch_job(job: &Value) -> bool {
+    preflight_id(job).is_some() || job["type"] == "dji-submit"
+}
+fn automatic_media(job: &Value) -> bool {
+    report_job(job) && job["automaticReportStart"].is_i64()
+}
+fn yield_automatic_media(inner: &mut Inner, session: &str) {
+    // Finish the current photo and let the collector checkpoint it. Dropping
+    // its lease releases the workspace on the next idle heartbeat.
+    for (_, pending) in inner.pending.extract_if(|_, p| p.session == session && !p.sent && automatic_media(&p.job)) {
+        pending.reject_before_dispatch(FLIGHT_PRIORITY.into());
+    }
+}
 fn allowed_by_workspace(inner: &Inner, pending: &Pending) -> bool {
     !workspace_job(&pending.job) || (!inner.retiring_workspaces.contains(&pending.session) || health_job(&pending.job))
         && inner.workspace_owners.get(&pending.session).is_none_or(|owner| owner.allows(&pending.job))
@@ -523,30 +542,34 @@ fn dispatch(inner: &mut Inner, id: String) -> Option<Value> {
     let p = inner.pending.get_mut(&id)?;
     // A slow browser can claim a report read after midnight, even if the
     // caller queued it while the flight still belonged to today.
-    let eligible = if let Some(start) = p.job.as_object_mut()?.remove("automaticReportStart").and_then(|v| v.as_i64()) {
-        crate::flight_report::require_report_day(true, start, chrono::Utc::now())
-    } else if p.job["type"] == "dji-prepare" || (p.job["queuedForWorkspace"] == true && preflight_id(&p.job).is_some()) {
-        // A session/queue failure is still before handoff. Persist the reservation
-        // before Chrome can see this request, even if the app immediately quits.
+    let eligible = if launch_job(&p.job) {
+        // Check and reserve in one transaction before Chrome can see the job.
         inner.flight_db_path.as_deref().ok_or_else(|| "巡查任务数据库尚未就绪。".to_string()).and_then(|path| {
             let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .map_err(|e| e.to_string())?;
-            // A busy database can retry the same preparation without delaying unrelated heartbeats.
             db.busy_timeout(Duration::ZERO).map_err(|e| e.to_string())?;
-            let event_id = preflight_id(&p.job).ok_or("本次准备任务缺少事件 ID。")?;
-            if p.job["queuedForWorkspace"] == true {
-                crate::flight::recheck_queued_preflight(&db, event_id, crate::monitoring::now())?;
+            let at = crate::monitoring::now();
+            if let Some(id) = preflight_id(&p.job) {
+                crate::flight::authorize_preflight(&db, id, at, p.job["queuedForWorkspace"] == true, p.job["type"] == "dji-prepare")?;
+            } else {
+                if inner.clients.values().filter(|c| crate::readiness::compatible(&c.version)).count() > 1 {
+                    return Err("存在多个浏览器连接，未派发提交请求，请核查原草稿。".into());
+                }
+                p.job["expiresAt"] = json!(crate::flight::authorize_dispatch(&db, &p.job, at)?);
             }
-            if p.job["type"] == "dji-prepare" { crate::flight::mark_preparation_delivered(&db, event_id)?; }
             Ok(())
         })
+    } else if let Some(start) = p.job.as_object_mut()?.remove("automaticReportStart").and_then(|v| v.as_i64()) {
+        crate::flight_report::require_report_day(true, start, chrono::Utc::now())
     } else { Ok(()) };
     if let Err(error) = eligible {
         inner.pending.remove(&id)?.reject_before_dispatch(error);
         return None;
     }
     p.sent = true;
-    p.job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + p.execution_timeout as i64 * 1000);
+    if p.job["type"] != "dji-submit" {
+        p.job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + p.execution_timeout as i64 * 1000);
+    }
     if let Some(started) = p.dispatched.take() { let _ = started.send(Ok(())); }
     let mut job = p.job.clone();
     job.as_object_mut()?.remove("preflightEventId");
@@ -960,10 +983,10 @@ impl Bridge {
         auto_submit: bool,
         origin: crate::flight::DraftPhase,
     ) -> Result<Value, String> {
-        self.flight_job(event_id, name, route, Some(origin), auto_submit).await
+        self.flight_job(event_id, name, route, Some(origin), auto_submit, None).await
     }
-    pub async fn submit_flight(&self, event_id: &str, name: &str, route: &crate::flight::FlightRoute) -> Result<Value, String> {
-        self.flight_job(event_id, name, route, None, false).await
+    pub async fn submit_flight(&self, event_id: &str, name: &str, route: &crate::flight::FlightRoute, submit_before: i64) -> Result<Value, String> {
+        self.flight_job(event_id, name, route, None, false, Some(submit_before)).await
     }
     pub async fn sync_flight_routes(&self) -> Result<Value, String> {
         let session = {
@@ -1015,6 +1038,7 @@ impl Bridge {
         route: &crate::flight::FlightRoute,
         preparation: Option<crate::flight::DraftPhase>,
         auto_submit: bool,
+        submit_before: Option<i64>,
     ) -> Result<Value, String> {
         let session = {
             let mut inner = self.0.lock().unwrap();
@@ -1027,12 +1051,15 @@ impl Bridge {
                 .collect();
             sessions.sort();
             if sessions.len() != 1 {
-                return Err(session_count_error(inner.clients.len(), sessions.len()));
+                let reason = session_count_error(inner.clients.len(), sessions.len());
+                if preparation.is_none() { return Ok(not_dispatched(event_id, reason)); }
+                return Err(reason);
             }
             sessions.remove(0)
         };
         let submit = preparation.is_none();
         let mut job = json!({"type": if submit { "dji-submit" } else { "dji-prepare" }, "eventId":event_id, "name":name, "route":route.name, "routeId":route.route_id, "folderPath":route.folder_path, "submit":submit, "autoSubmit":auto_submit});
+        if let Some(end) = submit_before { job["expiresAt"] = json!(end); }
         if let Some(origin) = preparation {
             job["resumingPreparation"] = json!(origin != crate::flight::DraftPhase::New);
             if origin == crate::flight::DraftPhase::LegacyEntryUnopened {
@@ -1122,6 +1149,15 @@ impl Bridge {
         } else {
             100
         };
+        let submitting = job["type"] == "dji-submit";
+        let preflight = preflight_id(&job).is_some();
+        let event_id = job["eventId"].as_str().unwrap_or_default().to_owned();
+        let refused = |detail| Ok(not_dispatched(&event_id, detail));
+        let queue_timeout = if submitting {
+            let remaining = job["expiresAt"].as_i64().unwrap_or_default().saturating_sub(chrono::Utc::now().timestamp_millis());
+            if remaining <= 0 { return refused("提交请求已过期，未派发。".into()); }
+            queue_timeout.min(Duration::from_millis(remaining as u64))
+        } else { queue_timeout };
         let business_site = crate::readiness::business_site(&job);
         let (tx, rx) = oneshot::channel();
         let (started_tx, mut started_rx) = oneshot::channel();
@@ -1135,12 +1171,12 @@ impl Bridge {
             if !workspace_job(&job) && !read_job(&job) && inner.pending.values().filter(|p| !workspace_job(&p.job) && !read_job(&p.job)).count() >= 8 {
                 return Err("采集任务过多，请稍后重试。".into());
             }
-            let client = inner
-                .clients
-                .get(&session)
-                .ok_or("插件未连接，请打开 Chrome 并重新加载插件。")?;
+            let unavailable = |detail| if submitting { refused(detail) } else { Err(detail) };
+            let Some(client) = inner.clients.get(&session) else {
+                return unavailable("插件未连接，请打开 Chrome 并重新加载插件。".into());
+            };
             if !crate::readiness::compatible(&client.version) {
-                return Err(format!("浏览器插件必须更新：当前 v{}，需要 v{} 或以上。请在 Chrome 扩展管理页重新加载插件。", client.version, crate::readiness::MIN_VERSION));
+                return unavailable(format!("浏览器插件必须更新：当前 v{}，需要 v{} 或以上。请在 Chrome 扩展管理页重新加载插件。", client.version, crate::readiness::MIN_VERSION));
             }
             if !report_job(&job) && job["type"] != "open-business-site"
                 && job["type"] != "dji-prepare"
@@ -1210,6 +1246,12 @@ impl Bridge {
             if report_read && matches!(inner.workspace_owners.get(&session), Some(WorkspaceOwner::Manual)) {
                 return Err(MANUAL_DRAFT_NOTICE.into());
             }
+            if preflight && matches!(inner.workspace_owners.get(&session), Some(WorkspaceOwner::Manual)) {
+                return Err(DRAFT_WAIT.into());
+            }
+            if automatic_media(&job) && inner.pending.values().any(|p| p.session == session && launch_job(&p.job)) {
+                return Err(FLIGHT_PRIORITY.into());
+            }
             let mut job = job;
             if let Some(id) = preflight_id(&job) {
                 if let Some(path) = inner.flight_db_path.as_deref() {
@@ -1219,16 +1261,18 @@ impl Bridge {
                         AND json_extract(value,'$.id')=? AND json_extract(value,'$.status')='preparing')", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
                     if !active { return Err("本次准备任务已结束，已取消浏览器请求。".into()); }
                 }
-                if active_workspace_job(&inner, &session) || inner.workspace_owners.get(&session).is_some_and(|owner| !owner.allows(&job)) {
-                    job["queuedForWorkspace"] = json!(true);
-                }
+            }
+            if launch_job(&job) && (active_workspace_job(&inner, &session)
+                || inner.workspace_owners.get(&session).is_some_and(|owner| !owner.allows(&job))) {
+                job["queuedForWorkspace"] = json!(true);
             }
             if matches!(job["type"].as_str(), Some("site-health" | "capture"))
                 && client.tabs.iter().any(|tab| tab.id == tab_id && dji_url(&tab.url)) {
                 job["djiWorkspace"] = json!(true);
             }
             wait_for_workspace = workspace_job(&job);
-            if !wait_for_workspace || report_read {
+            if launch_job(&job) { yield_automatic_media(&mut inner, &session); }
+            if !wait_for_workspace || report_read || preflight {
                 job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + queue_timeout.as_millis() as i64);
             }
             inner.pending.insert(
@@ -1254,12 +1298,21 @@ impl Bridge {
         loop {
             match tokio::time::timeout(queue_timeout, &mut started_rx).await {
                 Ok(Ok(decision)) => {
-                    decision?;
+                    if let Err(reason) = decision {
+                        return if submitting { refused(reason) } else { Err(reason) };
+                    }
                     break;
                 }
                 other => {
                     let mut inner = self.0.lock().unwrap();
                     // Heartbeats can continue indefinitely behind a draft or stuck navigation.
+                    if other.is_err() && (submitting || preflight) {
+                        if inner.pending.get(&id).is_some_and(|p| p.sent) { break; }
+                        if inner.pending.remove(&id).is_some() && submitting {
+                            return refused("提交请求排队已过期，未派发，请核查原草稿。".into());
+                        }
+                        return Err("司空起飞任务排队超时，请检查工作页状态。".into());
+                    }
                     if other.is_err() && report_read {
                         if inner.pending.get(&id).is_some_and(|p| p.sent) { break; }
                         inner.pending.remove(&id);
@@ -1326,11 +1379,69 @@ mod tests {
         receipt
     }
 
+    fn submission_fixture(inner: &mut Inner, id: &str) -> (tempfile::TempDir, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitoring.sqlite3");
+        let db = crate::monitoring::connect(&path).unwrap();
+        inner.flight_db_path = Some(path);
+        let hour = crate::monitoring::now().format("%Y-%m-%d %H:00:00").to_string();
+        let event = json!({"id":id, "name":"manual", "status":"submitting", "source":"manual",
+            "observedAt":hour, "sourceHour":hour, "draftPhase":"formEntered", "draftRouteId":"route",
+            "preview":false,"route":"目录 / 测试航线"});
+        let settings = crate::settings::Settings { no_fly_periods: vec![], ..Default::default() };
+        crate::monitoring::put(&db, "workspace_settings", &serde_json::to_string(&settings).unwrap()).unwrap();
+        crate::monitoring::put(&db, "flight_event", &event.to_string()).unwrap();
+        crate::monitoring::put(&db, &format!("flight_submission:{hour}"), id).unwrap();
+        (dir, json!({"type":"dji-submit", "submit":true, "eventId":id, "name":"manual", "routeId":"route", "route":"测试航线", "folderPath":[{"id":"folder","name":"目录"}],
+            "expiresAt":chrono::Utc::now().timestamp_millis()+30_000}))
+    }
+
+    #[test]
+    fn automatic_media_yields_only_undelivered_photos_in_the_flight_session() {
+        let mut inner = Inner::default();
+        let photo = json!({"type":"flight-dji-image", "automaticReportStart":1});
+        let _running = queue_fixture(&mut inner, "one", "running", photo.clone());
+        inner.pending.get_mut("running").unwrap().sent = true;
+        let _other = queue_fixture(&mut inner, "two", "other", photo.clone());
+        let _manual = queue_fixture(&mut inner, "one", "manual", json!({"type":"flight-dji-image"}));
+        let mut automatic = queue_fixture(&mut inner, "one", "queued", photo);
+        yield_automatic_media(&mut inner, "one");
+        assert_eq!(automatic.try_recv().unwrap().unwrap_err(), FLIGHT_PRIORITY);
+        assert_eq!(inner.pending.len(), 3);
+        assert!(inner.pending["running"].sent);
+    }
+
+    #[test]
+    fn flight_queue_expiry_is_final_even_with_a_live_heartbeat() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let session = Uuid::new_v4().to_string();
+            let (_dir, job) = {
+                let mut inner = bridge.0.lock().unwrap();
+                inner.clients.insert(session.clone(), Client { version: crate::readiness::MIN_VERSION.into(),
+                    tabs: vec![], last_seen: Instant::now(), activity: WorkerActivity::default() });
+                inner.workspace_owners.insert(session.clone(), WorkspaceOwner::Manual);
+                submission_fixture(&mut inner, "original")
+            };
+            let result = tokio::time::timeout(Duration::from_secs(1), bridge.request_inner(
+                session.clone(), -1, job, "request".into(), Duration::from_millis(10))).await.unwrap().unwrap();
+            assert_eq!(result["status"], "not_dispatched");
+            let prepare = json!({"type":"dji-prepare", "eventId":"other", "submit":false});
+            assert_eq!(bridge.request(session.clone(), -1, prepare).await.unwrap_err(), DRAFT_WAIT);
+            let mut inner = bridge.0.lock().unwrap();
+            assert!(inner.pending.is_empty());
+            inner.workspace_owners.remove(&session);
+            assert!(claim_parallel_reads(&mut inner, &session, false).is_empty());
+        });
+    }
+
     #[test]
     fn draft_owner_keeps_all_navigation_queued_and_services_other_sites_and_in_place_health() {
         let mut inner = Inner::default();
         let session = "local";
         let id = "event";
+        let (_dir, submit) = submission_fixture(&mut inner, id);
+        let deadline = submit["expiresAt"].clone();
         inner.workspace_owners.insert(session.into(), WorkspaceOwner::Draft { event_id: id.into() });
         for (key, job) in [
             ("tasks", json!({"type":"dji-tasks"})), ("routes", json!({"type":"dji-routes"})),
@@ -1338,13 +1449,13 @@ mod tests {
             ("open", json!({"type":"open-business-site","url":"https://fh.dji.com/"})),
             ("other", json!({"type":"dji-submit","eventId":"other"})),
             ("snapshot", json!({"type":"capture","djiWorkspace":true})),
-            ("submit", json!({"type":"dji-submit","eventId":id})),
+            ("submit", submit),
             ("health", json!({"type":"dji-health-open"})), ("map", json!({"type":"jiangsu-hourly"})),
         ] { let _receipt = queue_fixture(&mut inner, session, key, job); }
         let jobs = claim_parallel_reads(&mut inner, session, false);
         assert_eq!(jobs.len(), 2);
         assert!(jobs.iter().any(|job| job["id"] == "map"));
-        assert!(jobs.iter().any(|job| job["id"] == "submit"));
+        assert!(jobs.iter().any(|job| job["id"] == "submit" && job["expiresAt"] == deadline));
         assert!(claim_parallel_reads(&mut inner, session, false).is_empty());
         inner.pending.remove("submit");
         let health = claim_parallel_reads(&mut inner, session, false);
@@ -1629,11 +1740,14 @@ mod tests {
                     version: crate::readiness::MIN_VERSION.into(), tabs: vec![], last_seen: Instant::now(), activity: WorkerActivity::default(),
                 });
             }
+            let settings = crate::settings::Settings { no_fly_periods: vec![], ..Default::default() };
+            crate::monitoring::put(&db, "workspace_settings", &serde_json::to_string(&settings).unwrap()).unwrap();
             for (origin, status) in [
                 (DraftPhase::New, "preparing"), (DraftPhase::LegacyEntryUnopened, "preparing"),
                 (DraftPhase::Requested, "preparing"), (DraftPhase::New, "canceled"),
             ] {
-                let saved = json!({"id":"fixture","status":status,"draftPhase":origin});
+                let saved = json!({"id":"fixture","status":status,"draftPhase":origin,"source":"preview",
+                    "name":"演练", "preview":true, "observedAt":"2026-12-28 09:00:00"});
                 crate::monitoring::put(&db, "flight_event", &saved.to_string()).unwrap();
                 let worker = bridge.clone();
                 let result = tauri::async_runtime::spawn(async move {
@@ -1747,6 +1861,7 @@ mod tests {
     fn reads_bypass_busy_serial_work_with_a_small_batch_and_get_fresh_deadlines() {
         let mut inner = Inner::default();
         let mut receivers = Vec::new();
+        let (_dir, submit) = submission_fixture(&mut inner, "event");
         for i in 0..42 {
             let (tx, _rx) = oneshot::channel();
             let (started, receiver) = oneshot::channel();
@@ -1755,7 +1870,7 @@ mod tests {
                 image_base64: String::new(),
                 session: "a".into(), tab_id: i, sent: i == 0,
                 queued_at: Instant::now(), dispatched: Some(started), execution_timeout: 35,
-                job: json!({"type": if i < 2 { "dji-submit" } else { "site-health" }, "expiresAt": chrono::Utc::now().timestamp_millis() + 1_000}), result: tx,
+                job: if i < 2 { submit.clone() } else { json!({"type":"site-health", "expiresAt":chrono::Utc::now().timestamp_millis()+1_000}) }, result: tx,
             });
         }
         let reads = claim_parallel_reads(&mut inner, "a", true);

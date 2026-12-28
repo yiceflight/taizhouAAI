@@ -17,7 +17,7 @@ export function validatePlanJob(job) {
 }
 
 export function validateSubmitJob(job) {
-  if (job.type !== 'dji-submit' || job.submit !== true || !/^[a-f0-9-]{36}$/.test(job.eventId || '') ||
+  if (job.type !== 'dji-submit' || job.submit !== true || !Number.isSafeInteger(job.expiresAt) || job.expiresAt <= 0 || !/^[a-f0-9-]{36}$/.test(job.eventId || '') ||
       typeof job.name !== 'string' || !/^((?:钾离子超标巡查|PM2\.5超标巡查)-\d{8}-\d{2}|手动巡查-\d{8}-\d{2}-[a-f0-9]{8})$/.test(job.name) ||
       typeof job.route !== 'string' || !job.route.trim() || job.route.length > 200 ||
       !/^[a-f0-9-]{36}$/.test(job.routeId || '') ||
@@ -154,8 +154,11 @@ export function readFlightSubmissionIssue(expectedUrl, expectedName) {
   for (const dialog of dialogs) {
     const body = dialog.querySelector('[class*="-modal-body"]') || dialog;
     const message = (body.innerText || body.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!message) continue;
-    const weather = /天气阻飞|因天气原因|在线天气风速/.test(message);
+    if (!message) return '司空平台要求人工确认：弹窗内容尚未加载；未继续执行';
+    // Only a clear weather gate can release the next source hour. A question
+    // about canceling, or stacked dialogs, leaves the outcome unresolved.
+    const weather = dialogs.length === 1 && !/取消任务|取消计划|终止任务|取消作业/.test(message) &&
+      /不满足天气阻飞设置|因天气原因[：:,， ]*(?:在线天气风速|请确认执行|是否.*继续执行)/.test(message);
     return `司空平台${weather ? '天气阻飞' : '要求人工确认'}：${message.slice(0, 220)}；未继续执行`;
   }
   return null;
@@ -370,9 +373,10 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
     if (![expectedUrl, `${expectedUrl}/create-plan`].includes(location.href)) throw new Error('司空页面不匹配，请登录后重试');
     if (helpers.getGuard) {
       const guard = helpers.getGuard(expectedUrl, helpers.eventId);
-      if (!guard?.form || guard.handled) throw new Error('原计划草稿归属已变化');
+      if (!guard?.form || guard.handled || guard.operatorTouched) throw new Error('原计划草稿归属已变化');
     }
-    if (Number.isFinite(helpers.expiresAt) && Date.now() >= helpers.expiresAt) throw new Error('司空预填请求已过期，已停止填写');
+    if (submit && (!Number.isSafeInteger(helpers.expiresAt) || Date.now() >= helpers.expiresAt)) throw stepError('起飞提交期限已过，未点击确定');
+    if (!submit && Number.isFinite(helpers.expiresAt) && Date.now() >= helpers.expiresAt) throw new Error('司空预填请求已过期，已停止填写');
     if (Date.now() >= deadline) throw stepError(`${step}超时；已停止，请检查页面`);
   };
   try {
@@ -442,7 +446,15 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   const routeSelected = () => {
     const matches = routeNames(form);
     if (matches.length > 1) throw new Error('已选航线不唯一，已停止填写');
-    return matches.length === 1;
+    if (!matches.length) return false;
+    // An unrelated route can share the entire prefix. Only FlightHub's copy
+    // suffix may differ, including when the configured name is itself a copy.
+    const suffix = text(matches[0]).slice(routePrefix.length);
+    if (suffix && !/^(?:-副本(?:\(\d+\)|（\d+）)?)+$/.test(suffix)) {
+      if (submit) throw new Error('指定航线已变化，未提交');
+      return false;
+    }
+    return true;
   };
   if (!routeSelected() || (!submit && recipe.folderPath?.length)) {
     if (submit) throw new Error('指定航线已变化，未提交');
@@ -544,9 +556,18 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   }
   if (recipe.folderPath?.length && form.dataset.aaiRouteIdentity !== JSON.stringify([recipe.routeId, recipe.folderPath])) throw new Error('航线文件夹选择凭据已失效，请重新准备计划');
   const deviceCards = root => {
-    // Smallest visible card containing both model and exact device label.
-    return all('*', root).filter(e => text(e).includes(norm(recipe.dock)) && text(e).includes(norm(recipe.device)) && text(e).includes(norm(recipe.aircraft)))
-      .filter(e => ![...e.children].some(c => text(c).includes(norm(recipe.dock)) && text(c).includes(norm(recipe.device)) && text(c).includes(norm(recipe.aircraft))));
+    // A model or name fragment on a different dock must never be a match.
+    const cards = new Set();
+    for (const label of leaves(recipe.device, root)) {
+      for (let card = label.parentElement; card && card !== root; card = card.parentElement) {
+        if (leaves(recipe.dock, card).length === 1 && leaves(recipe.aircraft, card).length === 1 &&
+            leaves(recipe.device, card).length === 1) {
+          cards.add(card);
+          break;
+        }
+      }
+    }
+    return [...cards];
   };
   if (!deviceCards(form).length) {
     if (submit) throw new Error('指定机场已变化，未提交');
@@ -581,7 +602,8 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
     return false;
   };
   const checks = [
-    [finalNameInput.value === name, '计划名称'], [Number(height.value) === recipe.returnHeight, '最低返航高度（相对机场）'],
+    [unique(nameInputs(), '计划名称').value === name, '计划名称'],
+    [Number(field('最低返航高度（相对机场）', 'input', form).value) === recipe.returnHeight, '最低返航高度（相对机场）'],
     ...[recipe.precision, recipe.strategy, recipe.lostLink, '普通任务'].map(label => [selected(label), label]),
     [routeSelected(), '执行航线'], [deviceCards(form).length === 1, '选择设备'],
     [leaves(recipe.completion, form).length === 1, '完成动作'], [leaves(recipe.media, form).length === 1, '媒体存储位置'],
@@ -595,7 +617,18 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   let footer = form;
   while (footer && !leaves('确定', footer).length) footer = footer.parentElement;
   const confirmation = unique(leaves('确定', footer || form), '最终确定按钮');
-  if (!submit) return { status: 'ready', submitted: false, name, url: location.href, verified: checks.map(([, label]) => label) };
+  // Bind the verified selection to this live form, not just a copied dataset.
+  const selectionKey = Symbol.for('taizhou.verifiedSelection');
+  const routeLabel = unique(routeNames(form), '已选航线');
+  const deviceCard = unique(deviceCards(form), '选择设备');
+  const identity = JSON.stringify([helpers.eventId, name, recipe.routeId, recipe.folderPath, routePrefix]);
+  if (!submit) {
+    form[selectionKey] = { identity, routeLabel, deviceCard };
+    return { status: 'ready', submitted: false, name, url: location.href, verified: checks.map(([, label]) => label) };
+  }
+  const saved = form[selectionKey];
+  if (saved?.identity !== identity || saved.routeLabel !== routeLabel || saved.deviceCard !== deviceCard)
+    throw new Error('航线或机场选择已变化，请核查原计划');
   if (!/^((?:钾离子超标巡查|PM2\.5超标巡查)-\d{8}-\d{2}|手动巡查-\d{8}-\d{2}-[a-f0-9]{8})$/.test(name)) throw new Error('演练或未知计划禁止提交');
   check();
   const button = confirmation.closest('button,[role="button"]');
@@ -605,6 +638,9 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   // If Chrome tears the page down during the click, the caller must not be
   // told nothing was sent: the flag is set immediately before the mutation.
   if (clicked) throw stepError('已点击计划确定，禁止重复提交', true);
+  const issue = readSubmissionIssue(expectedUrl);
+  if (issue) throw stepError(issue, false);
+  check();
   clicked = true;
   button.click();
   const receiptDeadline = Date.now() + 8000;
@@ -621,7 +657,12 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   }
   throw stepError('已点击计划确定，但未收到可核对的计划列表回执', true);
   } catch (error) {
-    // Only this function knows whether the confirmation was clicked.
+    // CDP discards custom Error properties. Return a receipt only when this
+    // invocation can prove it stopped before the sole click.
+    if (submit && helpers.receipt && !clicked && !error?.sent) {
+      return { status: 'not_clicked', submitted: false, eventId: helpers.eventId, name,
+        detail: String(error?.message || error).slice(0, 300) };
+    }
     if (error && typeof error === 'object' && !error.sent) error.sent = clicked;
     throw error;
   }

@@ -21,6 +21,23 @@ const reading = (d: MonitorView, potassium: number | null, age = 1) => {
   return d;
 };
 describe('drone task display',()=>{
+  it('ignores a future sample without masking a fresh exceedance from the same metric', () => {
+    const d = data();
+    d.rows = [
+      { time: '2026-12-28 16:00:00', potassium: 0.1, pm25: 55 },
+      { time: '2026-12-28 15:00:00', potassium: null, pm25: 20 },
+      { time: '2026-12-28 14:00:00', potassium: 2, pm25: 70 },
+    ];
+    const summary = flightSummary(d, true, Date.parse('2026-12-28T15:10:00+08:00'));
+    expect(summary.title).toBe('K⁺ 超标 · 等待巡飞任务');
+  });
+  it('surfaces manual draft protection and automatic expiry reasons', () => {
+    const d = data();
+    d.flight.event = { ...event('preparing'), retryAt: now + 60000, error: '司空工作页有人工草稿，请核查。' };
+    expect(flightSummary(d, true, now).detail).toContain('人工草稿');
+    d.flight.event = { ...event('canceled'), error: '来源数据已过期' };
+    expect(flightSummary(d, true, now).detail).toContain('已过期');
+  });
   it('shows a fresh PM2.5 warning above policy even when a failed task remains', () => {
     const d = data();
     d.rows = [{ time: new Date(now + 7 * 3600000).toISOString().slice(0,19).replace('T',' '), potassium: 0.49, pm25: 31 }];
@@ -344,6 +361,8 @@ describe('drone task display',()=>{
     const doc = parseHTML(renderToStaticMarkup(<MonitoringPanel data={d} ready started busy={false} action={async()=>true} onPrepare={()=>{}} onFlight={()=>{}} />)).document;
     const task = doc.querySelector('#monitoring-task-details')!;
     expect(task.textContent).toContain('到司空核查任务');
+    expect(task.textContent).toContain('继续核查并阻止重复起飞');
+    expect(task.textContent).not.toContain('恢复起飞入口');
     for (const label of ['查看任务详情', '查看实时监测', '核查后重新发起', '更多 ⋯']) expect(task.textContent).not.toContain(label);
     expect(button(doc, '刷新状态')).toBeDefined();
   });

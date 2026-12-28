@@ -61,9 +61,12 @@ export function latestValidRow(data: Pick<StationReadings, 'rows'> | null, field
 }
 export function triggerReading(data: StationReadings | null, now = Date.now()) {
   const settings = data?.settings ?? defaultSettings;
-  const potassium = latestValidRow(data, 'potassium') ?? data?.rows.find(row => row.potassium != null);
-  const pm25 = latestValidRow(data, 'pm25') ?? data?.rows.find(row => row.pm25 != null);
   const fresh = (row: HourRow | undefined) => !!row && now >= hourTime(row.time) && now - hourTime(row.time) <= 3 * 3600000;
+  // Display an invalid timestamp only when there is no usable sample for this metric.
+  const sample = (field: 'potassium' | 'pm25') => data?.rows.find(row => Number.isFinite(row[field]) && fresh(row))
+    ?? latestValidRow(data, field) ?? data?.rows.find(row => row[field] != null);
+  const potassium = sample('potassium');
+  const pm25 = sample('pm25');
   const potassiumValid = settings.potassiumEnabled !== false && fresh(potassium) && Number.isFinite(potassium?.potassium);
   const pm25Valid = settings.pm25Enabled !== false && fresh(pm25) && Number.isFinite(pm25?.pm25);
   const potassiumExceeded = potassiumValid && potassium!.potassium! > settings.potassiumThreshold;
@@ -103,7 +106,7 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
         ? `第 ${event.attempt + 1}/${data.flight.attemptLimit} 次准备` : '将重新检查起飞条件';
       return {
         title: `${waitingForPage ? '等待司空页面就绪' : '巡查计划准备未完成'} · ${next}`,
-        detail: waitingForPage ? '页面就绪后继续填写计划，可取消本次任务。' : `${attempt}，起飞请求尚未发送。`,
+        detail: waitingForPage ? (event.error?.includes('人工草稿') ? event.error : '页面就绪后继续填写计划，可取消本次任务。') : `${attempt}，起飞请求尚未发送。`,
         tone: 'warning',
       };
     }
@@ -154,7 +157,7 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
   if (event?.status === 'canceled') {
     if (event.preview || event.source === 'preview') return { title: '填写演练 · 已取消', detail: '取消演练不影响自动触发', tone: 'muted' };
     if (event.source === 'manual') return { title: '手动任务已取消', detail: '该小时不再自动触发 · 可立即执行任务', tone: 'muted' };
-    return { title: '无人机 · 任务已取消', detail: event.source === 'auto' ? '该小时不再自动触发 · 新小时重新判断' : '可立即执行任务', tone: 'muted' };
+    return { title: '无人机 · 任务已取消', detail: event.error || (event.source === 'auto' ? '该小时不再自动触发 · 新小时重新判断' : '可立即执行任务'), tone: 'muted' };
   }
   const { potassium, pm25, triggerHour, valid, potassiumExceeded, pm25Exceeded, exceeded, potassiumThreshold, pm25Threshold } = triggerReading(data, now);
   if (noFlyPeriod(data.settings, now)) return { title: '禁飞时间 · 不执行起飞', detail: '超标仅记录', tone: 'muted' };

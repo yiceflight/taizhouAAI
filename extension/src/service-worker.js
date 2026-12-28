@@ -415,19 +415,10 @@ async function prepareFlight(job) {
 }
 async function submitFlight(job) {
   validateSubmitJob(job);
-  // Serialised into the page with fillFlightPlan. Keeping them inside this
-  // function means the page needs nothing but what the expression carries.
-  function stepErrorForSubmission(message, sent = false) { return Object.assign(new Error(message), { sent }); }
-  function submissionOutcome(error, fallback) {
-    if (error && typeof error === 'object' && typeof error.sent !== 'boolean') error.sent = fallback;
-    // The bridge protocol carries only the message, so the flag also travels
-    // as a fixed suffix the native client can read without guessing.
-    if (error && typeof error === 'object' && error.sent === false && !/；未发送起飞请求$/.test(error.message || '')) {
-      error.message = `${error.message || '司空提交失败'}；未发送起飞请求`;
-    }
-    return error;
-  }
-  if (capturing) throw new Error('另一个任务正在执行，起飞请求未执行');
+  const stopped = detail => ({ status: 'not_clicked', submitted: false, eventId: job.eventId, name: job.name, detail });
+  const expired = () => Date.now() >= job.expiresAt;
+  const timeout = '起飞提交期限已过，未点击确定，请核查原计划。';
+  if (capturing) return stopped('另一个任务正在执行，未点击确定，请核查原计划。');
   capturing = true;
   let tabId;
   let attached = false;
@@ -438,11 +429,12 @@ async function submitFlight(job) {
     const reviewKey = `flight-review-${job.eventId}`;
     const saved = await chrome.storage.local.get([key, claim, entryKey, reviewKey]);
     if (saved[claim]) throw new Error('此任务已经尝试提交，请到司空核查，禁止重复提交');
+    if (expired()) return stopped(timeout);
     const review = saved[reviewKey];
     if (review?.canceled) throw new Error('用户已取消本次作业');
     const tab = await eventFlightTab(djiWorkspace, job.eventId, saved[key]);
     if (!tab || tab.pendingUrl || tab.url !== `${PLAN_URL}/create-plan` || saved[entryKey]?.phase !== 'entered'
-        || saved[entryKey].tabId !== tab.id) throw new Error('原计划草稿不可用，请核查原任务');
+        || saved[entryKey].tabId !== tab.id) return stopped('原计划草稿不可用，请核查原任务');
     tabId = tab.id;
     if (review?.startedAt) {
       const remaining = Math.max(0, 30000 - (Date.now() - review.startedAt));
@@ -451,30 +443,25 @@ async function submitFlight(job) {
       if (afterWait?.canceled) throw new Error('用户已取消本次作业');
     }
     const original = await eventFlightTab(djiWorkspace, job.eventId, tabId);
-    if (original?.url !== tab.url || original.pendingUrl) throw new Error('原计划草稿不可用，请核查原任务');
+    if (original?.url !== tab.url || original.pendingUrl) return stopped('原计划草稿不可用，请核查原任务');
+    if (expired()) return stopped(timeout);
     attached = await debuggerSession.acquire(tabId);
     // Automatic submission is governed by the native scheduler and the
     // verified form receipt. The content-script overlay may be absent on a
     // pre-update tab and is deliberately not a submission gate.
     // Persist BEFORE any potentially executing script. A lost receipt or worker
     // restart must never cause another click for the same event.
+    if (expired()) return stopped(timeout);
     await chrome.storage.local.set({ [claim]: { attemptedAt: Date.now() } });
-    // A submitted flight must never be reported as "nothing was sent": the
-    // native client uses that flag to decide whether the same hour may retry.
-    let response;
-    try {
-      response = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
-        expression: `(${fillFlightPlan.toString()})(${JSON.stringify({...PLAN_RECIPE, route: job.route, routeId: job.routeId, folderPath: job.folderPath})}, ${JSON.stringify(job.name)}, ${JSON.stringify(PLAN_URL)}, true, (${readFlightSubmissionIssue.toString()}), {stepError:(${stepErrorForSubmission.toString()}),findPlanForm:(${findPlanForm.toString()}),getGuard:(${planDraftGuard.toString()}),eventId:${JSON.stringify(job.eventId)}})`,
-        awaitPromise: true, returnByValue: true,
-      });
-    } catch (error) {
-      // Chrome reports an uncaught page error without the flag, which is the
-      // same situation as a lost receipt: the click may have happened.
-      throw submissionOutcome(error, true);
-    }
-    let result;
-    try { result = evaluationValue(response); }
-    catch (error) { throw submissionOutcome(error, true); }
+    if (expired()) return stopped(timeout);
+    // Transport errors and missing receipts are ambiguous even if their
+    // message happens to contain words such as “取消” or “未发送”.
+    const result = evaluationValue(await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+      expression: `(${fillFlightPlan.toString()})(${JSON.stringify({...PLAN_RECIPE, route: job.route, routeId: job.routeId, folderPath: job.folderPath})}, ${JSON.stringify(job.name)}, ${JSON.stringify(PLAN_URL)}, true, (${readFlightSubmissionIssue.toString()}), {receipt:true,findPlanForm:(${findPlanForm.toString()}),getGuard:(${planDraftGuard.toString()}),eventId:${JSON.stringify(job.eventId)},expiresAt:${JSON.stringify(job.expiresAt)}})`,
+      awaitPromise: true, returnByValue: true,
+    }));
+    if (result.status === 'not_clicked' && result.submitted === false && result.eventId === job.eventId &&
+        result.name === job.name && typeof result.detail === 'string') return result;
     if (result.status !== 'submitted' || result.submitted !== true || result.name !== job.name || result.url !== PLAN_URL) throw new Error('起飞提交回执不匹配');
     await djiWorkspace.release('flight', job.eventId).catch(() => false);
     return result;
@@ -732,7 +719,7 @@ async function keepAlive() {
   } finally { keepingAlive = false; }
 }
 async function executeJob(job) {
-  if (Number.isFinite(job.expiresAt) && Date.now() >= job.expiresAt) return null;
+  if (job.type !== 'dji-submit' && Number.isFinite(job.expiresAt) && Date.now() >= job.expiresAt) return null;
   if (!["open-business-site", "dji-tasks", "dji-routes", "dji-weather", "dji-submit", "dji-open-prepared", "dji-status", "site-health", "jiangsu-health", "airins-health-open", "dji-health-open", "capture", "jiangsu-hourly", "dji-prepare", "flight-missions", "flight-airins", "flight-dji-list", "flight-dji-image", "airins-realtime"].includes(job.type) || !Number.isInteger(job.tabId)) return null;
   let result;
   if (job.type === 'flight-dji-image') job.photoSteps = [];

@@ -8,7 +8,7 @@ import { evaluationValue } from '../extension/src/bridge-core.js';
 import { PLAN_URL, PLAN_RECIPE, validatePlanJob, validateSubmitJob, findPlanEntry, findPlanForm, planDraftGuard, eventFlightTab, retirePlanDraft, draftDisposition, matchesLegacyDraft, openPlanForm, fillFlightPlan, readFlightStatus, readFlightSubmissionIssue, stepError } from '../extension/src/flight-plan.js';
 const TEST_ROUTE = '东南火点巡查航线-改';
 const TEST_RECIPE = { ...PLAN_RECIPE, route: TEST_ROUTE };
-const job = { type: 'dji-prepare', submit: false, eventId: '00000000-0000-4000-8000-000000000001', name: '钾离子超标巡查-20260922-09', route: TEST_ROUTE, routeId: '00000000-0000-4000-8000-000000000002', folderPath: [{id:'folder',name:'日常巡逻'}] };
+const job = { expiresAt: Date.now()+600000, type: 'dji-prepare', submit: false, eventId: '00000000-0000-4000-8000-000000000001', name: '钾离子超标巡查-20260922-09', route: TEST_ROUTE, routeId: '00000000-0000-4000-8000-000000000002', folderPath: [{id:'folder',name:'日常巡逻'}] };
 function workspaceBindings(chrome) {
   const storedId = async () => {
     const key = 'flight-' + job.eventId;
@@ -125,9 +125,9 @@ function fixture({ ambiguous=false, confirmOnly=false, changedHeight=false, base
         tree.firstElementChild.className='';target.className='uranus-tree-item-selected';
         // Same name remains visible until the async list response arrives.
         const xhr=new FakeXHR();xhr.open('GET','https://es-flight-api-cn.djigate.com/wayline/api/v1/workspaces/project/web-waylines?file_type=5&parent_id=folder-target&page=1');
-        setTimeout(()=>{card.__vueParentComponent.props.item={id:'correct-route',parent_id:'folder-target'};xhr.finish([{id:'correct-route',parent_id:'folder-target',name:TEST_ROUTE}]);},25);
+        setTimeout(()=>{card.__vueParentComponent.props.item={id:job.routeId,parent_id:'folder-target'};xhr.finish([{id:job.routeId,parent_id:'folder-target',name:TEST_ROUTE}]);},25);
       };
-      card.querySelector('span').addEventListener('click',()=>assert.equal(card.__vueParentComponent.props.item.id,'correct-route'));
+      card.querySelector('span').addEventListener('click',()=>assert.equal(card.__vueParentComponent.props.item.id,job.routeId));
     }
     if (previewRoute) { const preview=document.createElement('aside'); preview.textContent=previewRoute; preview.onclick=()=>{throw Error('must not click a preview title')}; document.body.append(preview); }
     for (const item of library.querySelectorAll('.route span')) item.onclick=()=>{chosenRoute=item.textContent;document.querySelector('input[placeholder]').value='新建计划30';document.querySelector('#selected-route').textContent=baseRoute?TEST_ROUTE:selectedRoute;library.remove()};
@@ -143,9 +143,9 @@ function fixture({ ambiguous=false, confirmOnly=false, changedHeight=false, base
   if(confirmOnly) btn('普通任务').setAttribute('type','submit');
   if(changedHeight) document.querySelector('#height').addEventListener('change',e=>e.target.value='60');
   let clock=0;
-  const run=(commit)=>runInNewContext(`(${fillFlightPlan.toString()})(${JSON.stringify(folderTest ? {...TEST_RECIPE,routeId:'correct-route',folderPath:[{id:'folder-target',name:'日常巡逻航线'}]} : TEST_RECIPE)},${JSON.stringify(name)},${JSON.stringify(PLAN_URL)},${commit},(${readFlightSubmissionIssue.toString()}),{findPlanForm:(${findPlanForm.toString()})})`, { document, location, URL, XMLHttpRequest:FakeXHR, HTMLInputElement:window.HTMLInputElement, Event:window.Event, Date:fastClock?{now:()=>clock}:Date, setTimeout:fastClock?(fn,ms)=>{clock+=ms;fn()}:setTimeout, getComputedStyle:()=>({visibility:'visible'}) });
+  const run=(commit,expiresAt=job.expiresAt)=>runInNewContext(`(${fillFlightPlan.toString()})(${JSON.stringify(folderTest ? {...TEST_RECIPE,routeId:job.routeId,folderPath:[{id:'folder-target',name:'日常巡逻航线'}]} : TEST_RECIPE)},${JSON.stringify(name)},${JSON.stringify(PLAN_URL)},${commit},(${readFlightSubmissionIssue.toString()}),{eventId:${JSON.stringify(job.eventId)},expiresAt:${JSON.stringify(expiresAt)},findPlanForm:(${findPlanForm.toString()})})`, { document, location, URL, XMLHttpRequest:FakeXHR, HTMLInputElement:window.HTMLInputElement, Event:window.Event, Date:fastClock?{now:()=>clock}:Date, setTimeout:fastClock?(fn,ms)=>{clock+=ms;fn()}:setTimeout, getComputedStyle:()=>({visibility:'visible'}) });
   const execute=async()=>{const draft=await run(false); return submit?run(true):draft;};
-  return {execute,prepare:()=>run(false),commit:()=>run(true),document,chosenRoute:()=>chosenRoute,submissions:()=>submissions,followupExecutions:()=>followupExecutions};
+  return {execute,prepare:()=>run(false),commit:expiresAt=>run(true,expiresAt),document,chosenRoute:()=>chosenRoute,submissions:()=>submissions,followupExecutions:()=>followupExecutions};
 }
 test('video recipe fills and verifies the form without ever clicking final confirmation', async()=>{
   const f=fixture();const result=await f.execute();assert.equal(result.submitted,false);assert.equal(result.status,'ready');assert.equal(f.submissions(),0);assert.equal(f.document.querySelector('#height').value,'110');assert.equal(f.document.querySelector('input[placeholder]').value,job.name);
@@ -173,8 +173,8 @@ for (const notificationControls of [false, true]) {
  });
 }
 test('original route name is accepted when the platform omits its temporary copy suffix',async()=>{const f=fixture({baseRoute:true});assert.equal((await f.execute()).status,'ready');assert.equal(f.submissions(),0)});
-test('route suffixes are ignored in the library, selected form and submission checks', async()=>{
-  for (const suffix of ['-副本(6)', '-副本(27)', '-新版', '']) {
+test('only recognized FlightHub copy suffixes may change during submission', async()=>{
+  for (const suffix of ['-副本(6)', '-副本(27)', '-副本（7）', '']) {
     const route=TEST_ROUTE+suffix;
     const f=fixture({submit:true,libraryRoute:route,selectedRoute:route,previewRoute:TEST_ROUTE});
     assert.equal((await f.prepare()).status,'ready');assert.equal(f.submissions(),0);
@@ -504,26 +504,16 @@ test('automatic preparation accepts verified flight fields while still rejecting
     }
   }
 });
-test('submission failures always report whether the launch click may have happened',async()=>{
+test('transport errors cannot stand in for a structured pre-click receipt',async()=>{
   const { readFile }=await import('node:fs/promises');
   const worker=await readFile(new URL('../extension/src/service-worker.js',import.meta.url),'utf8');
   const source=worker.slice(worker.indexOf('async function submitFlight(job)'),worker.indexOf('async function openPreparedFlight(job)'));
   const submittedJob={...job,type:'dji-submit',submit:true};
-  // Page ran, nothing clicked: a retry with a fresh draft is safe.
-  const notSent=async error=>{
-    const stored={[`flight-${job.eventId}`]:42,[`flight-entry-${job.eventId}`]:{tabId:42,phase:'entered'},[`flight-review-${job.eventId}`]:{tabId:42,startedAt:null,canceled:false}};
-    const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{getInGroup:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{if(error)throw error;return{exceptionDetails:{text:'x',exception:{description:'Error: '+error}}}}}};
-    const execute=runInNewContext('let capturing=false; '+source+'; submitFlight',{chrome,...workspaceBindings(chrome),debuggerSession:{acquire:async()=>true,release:async()=>{}},Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,findPlanForm,planDraftGuard,fillFlightPlan,readFlightSubmissionIssue,evaluationValue,stepError});
-    return assert.rejects(execute(submittedJob),e=>{assert.match(String(e),/未发送起飞请求$/);return true});
-  };
-  await notSent('填写超时；未发送起飞请求');
-  // Page threw before the click: the worker cannot prove the click was not
-  // made, so it must not claim the request was unsent.
-  for(const error of ['Runtime.evaluate: Target closed','页面脚本执行失败']){
+  for(const error of ['Runtime.evaluate: Target closed','页面脚本执行失败','填写超时；未发送起飞请求']){
     const stored={[`flight-${job.eventId}`]:42,[`flight-entry-${job.eventId}`]:{tabId:42,phase:'entered'},[`flight-review-${job.eventId}`]:{tabId:42,startedAt:null,canceled:false}};
     const chrome={storage:{local:{get:async keys=>Object.fromEntries(keys.map(k=>[k,stored[k]])),set:async values=>Object.assign(stored,values)}},tabs:{getInGroup:async()=>({id:42,url:PLAN_URL+'/create-plan'}),update:async()=>{},sendMessage:async()=>({ok:true})},debugger:{attach:async()=>{},detach:async()=>{},sendCommand:async()=>{throw Error(error)}}};
     const execute=runInNewContext('let capturing=false; '+source+'; submitFlight',{chrome,...workspaceBindings(chrome),debuggerSession:{acquire:async()=>true,release:async()=>{}},Date,JSON,PLAN_URL,PLAN_RECIPE,validateSubmitJob,findPlanForm,planDraftGuard,fillFlightPlan,readFlightSubmissionIssue,evaluationValue,stepError});
-    await assert.rejects(execute(submittedJob),e=>{assert.match(String(e),new RegExp(error));assert.doesNotMatch(String(e),/未发送起飞请求/);return true});
+    await assert.rejects(execute(submittedJob),e=>e.message===error);
   }
 });
 
@@ -755,7 +745,9 @@ test('a draft moved during the final review cannot be submitted or focused', asy
     chrome, ...workspaceBindings(chrome), validateSubmitJob, PLAN_URL, Date: { now: () => 1100 },
     setTimeout(fn) { inGroup = false; fn(); }, debuggerSession: { release: async () => {} },
   });
-  await assert.rejects(submitFlight({ ...job, type: 'dji-submit', submit: true }), /核查原任务/);
+  const refusal = await submitFlight({ ...job, type: 'dji-submit', submit: true });
+  assert.equal(refusal.status, 'not_clicked');
+  assert.match(refusal.detail, /核查原任务/);
   await assert.rejects(openPreparedFlight(job), /核查原任务/);
   assert.equal(stored['flight-submit-' + job.eventId], undefined);
 });
@@ -876,4 +868,110 @@ test('a renamed live original and a missing document token are distinct from a c
   assert.equal(disposition(), 'operator');
   guard.replaced = true;
   assert.equal(disposition(), 'foreign');
+});
+
+test('missing or malformed click deadlines cannot authorize submission', async () => {
+  for (const expiresAt of [undefined, null, 0, 1.5, '12345', Infinity]) {
+    assert.throws(() => validateSubmitJob({ ...job, type: 'dji-submit', submit: true, expiresAt }));
+  }
+  const f = fixture({ fastClock: true });
+  await f.prepare();
+  await assert.rejects(f.commit(null), /期限已过/);
+  assert.equal(f.submissions(), 0);
+});
+
+test('copied form markers cannot authorize a similar route, another dock or replacement cards', async () => {
+  for (const [selector, value] of [
+    ['#selected-route', TEST_ROUTE + '-测试区域'], ['#selected-device span:nth-child(2)', '泰州环境监测二号站'],
+    ['#selected-device span:first-child', 'Dock 30'], ['#selected-device span:last-child', 'Matrice 4TD Plus'],
+    ['#selected-route', null], ['#selected-device > div', null],
+  ]) {
+    const f = fixture({ folderTest: true, submit: true });
+    await f.prepare();
+    const node = f.document.querySelector(selector);
+    if (value) node.textContent = value;
+    else node.replaceWith(node.cloneNode(true));
+    await assert.rejects(f.commit(), /变化/);
+    assert.equal(f.submissions(), 0);
+  }
+});
+
+test('a post-click question containing 取消 is an unresolved receipt', async () => {
+  const f = fixture({ submit: true, fastClock: true, submissionDialog: '<p>是否取消任务？</p><button>取消</button>' });
+  await assert.rejects(f.execute(), e => e.sent === true && /要求人工确认：是否取消任务/.test(e.message));
+  assert.equal(f.submissions(), 1);
+  assert.equal(f.followupExecutions(), 0);
+});
+
+test('empty dialogs and ambiguous weather or cancellation text never release a mission', async () => {
+  for (const message of ['', '因天气原因，是否取消任务？', '在线天气风速已更新', '是否解除天气阻飞设置？']) {
+    const f = fixture({ submit: true, fastClock: true, submissionDialog: '<p>' + message + '</p>' });
+    await assert.rejects(f.execute(), e => e.sent === true && /要求人工确认/.test(e.message));
+    assert.equal(f.submissions(), 1);
+    assert.equal(f.followupExecutions(), 0);
+  }
+});
+
+test('worker and serialized renderer enforce the same absolute deadline and live draft', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function submitFlight(job)'), worker.indexOf('async function openPreparedFlight(job)'));
+  const start = Date.parse('2026-12-28T04:59:59.800+08:00');
+  for (const scenario of ['valid', 'boundary', 'at deadline', 'debugger', 'storage', 'touched', 'dialog']) {
+    let clock = start;
+    const expiresAt = start + (scenario === 'boundary' ? 200 : scenario === 'at deadline' ? 600 : 100000);
+    const f = fixture({ folderTest: true, submit: true });
+    await f.prepare();
+    const document = f.document;
+    const location = { href: PLAN_URL + '/create-plan' };
+    const guard = { eventId: job.eventId, valid: true, form: document.querySelector('#form'), check() {} };
+    document[Symbol.for('taizhou.planDraft')] = guard;
+    const stored = { ['flight-' + job.eventId]: 42, ['flight-entry-' + job.eventId]: { tabId: 42, phase: 'entered' },
+      ['flight-review-' + job.eventId]: { startedAt: start - 31000, canceled: false } };
+    const fakeDate = { now: () => clock };
+    const clicks = [];
+    document.querySelector('#confirm').onclick = () => {
+      clicks.push(clock);
+      location.href = PLAN_URL;
+      document.body.innerHTML = '<table><tr><td><span>' + job.name + '</span></td></tr></table>';
+    };
+    const chrome = {
+      storage: { local: { get: async () => stored, set: async values => {
+        Object.assign(stored, values);
+        if (scenario === 'storage') clock += 101000;
+      } } },
+      tabs: { getInGroup: async () => ({ id: 42, url: PLAN_URL + '/create-plan' }) },
+      debugger: { sendCommand: async (_, op, { expression }) => {
+        assert.equal(op, 'Runtime.evaluate');
+        const value = await runInNewContext(expression, { document, location, Date: fakeDate,
+          getComputedStyle: () => ({ visibility: 'visible' }), setTimeout: (fn, ms) => {
+            clock += ms;
+            if (scenario === 'touched') guard.operatorTouched = true;
+            if (scenario === 'dialog' && clock === start + 600) {
+              const dialog = document.createElement('div');
+              dialog.setAttribute('role', 'dialog');
+              dialog.textContent = '是否取消任务？';
+              document.body.append(dialog);
+            }
+            fn();
+          } });
+        return { result: { value } };
+      } },
+    };
+    const debuggerSession = { acquire: async () => { if (scenario === 'debugger') clock += 101000; return true; }, release: async () => {} };
+    const execute = runInNewContext('let capturing=false; ' + source + '; submitFlight', { chrome, ...workspaceBindings(chrome),
+      debuggerSession, Date: fakeDate, JSON, PLAN_URL, PLAN_RECIPE, validateSubmitJob, findPlanForm, planDraftGuard,
+      fillFlightPlan, readFlightSubmissionIssue, evaluationValue });
+    const receipt = await execute({ ...job, type: 'dji-submit', submit: true, expiresAt, folderPath: [{ id: 'folder-target', name: '日常巡逻航线' }] });
+    if (scenario === 'valid') {
+      assert.equal(receipt.status, 'submitted', receipt.detail);
+      assert.deepEqual(clicks, [start + 600]);
+    } else {
+      assert.equal(receipt.status, 'not_clicked', scenario);
+      assert.equal(receipt.eventId, job.eventId);
+      assert.equal(receipt.name, job.name);
+      assert.match(receipt.detail, scenario === 'touched' ? /归属已变化/ : scenario === 'dialog' ? /要求人工确认/ : /期限已过/);
+      assert.deepEqual(clicks, []);
+    }
+  }
 });

@@ -223,17 +223,17 @@ export function MonitoringPanel({ data, busy, ready, flightReady = ready, starte
         <div className="task-policy-row" role="row">
           <span className="task-policy-key" role="rowheader">触发条件</span>
           <strong className="task-policy-value" role="cell">{[settings.potassiumEnabled !== false ? `K⁺ > ${format(settings.potassiumThreshold)}` : '', settings.pm25Enabled !== false ? `PM2.5 > ${format(settings.pm25Threshold)}` : ''].filter(Boolean).join(' 或 ')} μg/m³</strong>
-          <small className="task-policy-detail" role="cell">同一小时的指标首次到达时判断，同时到达只判断一次；任一项超标可触发巡查</small>
+          <small className="task-policy-detail" role="cell">各指标独立取最新有效值，任一项超标可触发巡查。同一来源小时最多提交一次。</small>
         </div>
       </div>
-      <div className="task-policy-note"><span aria-hidden="true">i</span><p>{`执行流程：同步数据并生成超标任务 → 倒计时 ${settings.takeoffDelayMinutes} 分钟 → 填写巡查计划 → 核对 30 秒 → 自动提交起飞请求。`} 天气用于任务记录和风向选线，是否允许起飞由大疆后台决定；禁飞时段不提交起飞请求。</p></div>
+      <div className="task-policy-note"><span aria-hidden="true">i</span><p>{`执行流程：同步数据并生成超标任务 → 倒计时 ${settings.takeoffDelayMinutes} 分钟 → 填写巡查计划 → 核对 30 秒 → 自动提交起飞请求。`} 自动任务须在来源整点后 3 小时内提交，禁飞时段不提交起飞请求。天气用于任务记录和风向选线，是否允许起飞由大疆后台决定。</p></div>
       {pending && plan && <div className="task-details-copy"><p>{plan.name} · {plan.observedAt.slice(0, 16)}（北京时间）</p>{plan.sourceHour && <p>绑定小时数据：{plan.sourceHour.slice(0, 16)}（北京时间）</p>}
         {(plan.status === 'uncertain' || plan.retryAt) && plan.error && <details><summary>查看原始回执</summary><p>{plan.error}</p></details>}
       </div>}
       {pending && plan && !plan.preview && ['review_pending', 'ready', 'submitted', 'uncertain', 'flying', 'paused'].includes(plan.status) && <div className="task-details-copy" role="status">
         {plan.statusCheckedAt ? <p>最近核查：{new Date(plan.statusCheckedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {plan.statusCheckError ? '核查未完成' : plan.status === 'uncertain' ? '已读取司空任务，起飞结果仍待核查' : '已更新任务状态'}</p> : <p>尚未取得司空状态核查结果。</p>}
         {plan.statusCheckError && <p>司空核查：{plan.statusCheckError}</p>}
-        {plan.status === 'uncertain' && <p>手动刷新后，若司空仍未识别到任务状态，将保留历史记录并恢复起飞入口；再次起飞前请核对平台任务。</p>}
+        {plan.status === 'uncertain' && <p>若刷新后仍查不到原计划，系统会继续核查并阻止重复起飞。</p>}
       </div>}
     </section>
     <section className="data-card"><div className="chart-toolbar"><h3>小时变化趋势</h3><div className="button-row"><RangePicker value={range} onChange={setRange} /><div className="view-switcher-buttons" role="group" aria-label="数据展示方式"><button className={viewMode === 'chart' ? 'active' : ''} aria-pressed={viewMode === 'chart'} onClick={() => setViewMode('chart')}>图表</button><button className={viewMode === 'table' ? 'active' : ''} aria-pressed={viewMode === 'table'} onClick={() => setViewMode('table')}>表格</button></div></div></div>

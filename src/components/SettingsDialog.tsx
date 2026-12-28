@@ -133,7 +133,7 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
         <fieldset disabled={busy} className="settings-section"><legend>无人机起飞策略</legend>
           <div className="settings-flight-controls">
           <div className="settings-delay"><div className="settings-delay-copy"><label htmlFor="takeoff-delay">超标后起飞延迟</label><p id="takeoff-delay-help">K⁺ 或 PM2.5 超标后计时；0 表示不延迟，最多 1440 分钟</p></div><div className="settings-input"><input id="takeoff-delay" type="number" min="0" max="1440" step="1" required aria-describedby="takeoff-delay-help" value={delay} onChange={event => setDelay(event.target.value)} /><span>分钟</span></div></div>
-          <p className="notice settings-flight-note">K⁺ 或 PM2.5 超过阈值后自动创建巡查计划，等待设定延迟后自动执行。同一来源小时最多提交一次起飞请求。</p>
+          <p className="notice settings-flight-note">K⁺ 和 PM2.5 分别按最新有效值判断。自动任务须在来源整点后 3 小时内提交，含延迟、排队及 30 秒核对时间。同一来源小时最多提交一次起飞请求。{Number(delay) >= 180 && <strong role="status"> 当前延迟达到 3 小时，自动任务将在提交前过期。</strong>}</p>
           </div>
         </fieldset>
         <fieldset disabled={busy} className="settings-section settings-route-section"><legend>巡查航线</legend>
@@ -142,7 +142,7 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
           {routeError && <p className="notice warning settings-route-error" role="alert">{routeError}</p>}
           {pendingRoute ? <p className="settings-help" role="status">正在保存默认航线…</p> : routes?.selected && <p className="settings-help" aria-live="polite">已保存默认航线：{routes.selected}{routes.syncedAt ? ` · 同步于 ${new Date(routes.syncedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}` : ''}</p>}
           <div className="wind-route-config">
-            <p className="settings-help">风向规则（可选）优先于默认航线。按司空预报风向（风从哪里来）匹配八个方向，交界处归入顺时针一侧。未配置规则、该风向未配置航线，或预报风向缺测、过期、无效时，均使用默认航线。起飞前仍需通过天气复核。</p>
+            <p className="settings-help">风向规则（可选）优先于默认航线。按司空预报风向（风从哪里来）匹配八个方向，交界处归入顺时针一侧。未配置规则、该风向未配置航线，或预报风向缺测、过期、无效时，均使用默认航线。是否因天气阻飞由司空判定。</p>
             {windRules.some(rule => !windDirectionForRule(rule)) && <p className="notice warning" role="status">存在旧版自定义角度规则，请重新选择中文风向后保存；保存前原规则保持不变。</p>}
             <div className="wind-route-rules">{windRules.map((rule, index) => <div className="wind-route-rule" key={index}>
               <label>预报风向<select aria-label={`第 ${index + 1} 条风向规则风向`} value={windDirectionForRule(rule)?.id ?? ''} onChange={event => {

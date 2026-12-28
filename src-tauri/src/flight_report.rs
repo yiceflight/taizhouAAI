@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod evidence;
 mod cache;
+pub(crate) mod preview;
 mod presentation;
 mod air_chart;
 mod station_chart;
@@ -701,7 +702,7 @@ fn read_dji_tasks(db: &rusqlite::Connection) -> Result<Vec<DjiTask>, String> {
     .collect()
 }
 #[tauri::command]
-pub fn list_dji_report_tasks(app: tauri::AppHandle) -> Result<Vec<DjiTask>, String> {
+pub async fn list_dji_report_tasks(app: tauri::AppHandle) -> Result<Vec<DjiTask>, String> {
     let _access = crate::data_reset::access(&app)?;
     read_dji_tasks(&database(&app)?)
 }
@@ -975,7 +976,9 @@ pub async fn collect_flight_report(
     app: tauri::AppHandle,
     bridge: tauri::State<'_, Bridge>,
     request: CollectRequest,
-) -> Result<Collected, String> {
+    progress: tauri::ipc::Channel<String>,
+    builder: tauri::State<'_, preview::ReportBuilder>,
+) -> Result<preview::Preview, String> {
     let access = crate::data_reset::access(&app)?;
     crate::runtime_log::record(
         &app,
@@ -983,23 +986,31 @@ pub async fn collect_flight_report(
         "report",
         "collect_flight_report.started",
         "巡查报告采集开始",
-        serde_json::json!({}),
+        json!({"missionId": request.mission.mission_id, "automatic": request.automatic}),
     );
+    let id = progress.id();
+    let cancelled = builder.begin(id)?;
     let req = &request;
-    // Keep the browser's media owner recognised across the list, per-image
-    // reads, local cache lookups and explicit close, including early returns.
-    let _media_collection = if req.no_media { None } else {
-        Some(bridge.begin_media_collection(&req.dji_session, media_key(req)).await)
-    };
-    let check_day = || require_report_day(req.automatic, req.mission.start_time, Utc::now());
-    let read = |session, tab_id, mut job: Value| {
-        if req.automatic {
-            job["automaticReportStart"] = json!(req.mission.start_time);
-        }
-        bridge.request(session, tab_id, job)
-    };
-    let mut media_tab_open = false;
-    let result = async {
+    let report = |message: &str| { let _ = progress.send(message.to_owned()); };
+    let collect = async {
+        report("正在等待报告采集工作页…");
+        // Keep the browser's media owner recognised across the list, per-image
+        // reads and local cache lookups, including early returns.
+        let _media_collection = if req.no_media { None } else {
+            // A protected operator draft cannot be navigated to the media
+            // library. Explain this before collecting unrelated Airins data.
+            bridge.check_report_workspace(&req.dji_session)?;
+            Some(tokio::time::timeout(std::time::Duration::from_secs(120),
+                bridge.begin_media_collection(&req.dji_session, media_key(req))).await
+                .map_err(|_| "上一份报告仍在采集，请稍后重试。")?)
+        };
+        let check_day = || require_report_day(req.automatic, req.mission.start_time, Utc::now());
+        let read = |session, tab_id, mut job: Value| {
+            if req.automatic {
+                job["automaticReportStart"] = json!(req.mission.start_time);
+            }
+            bridge.request(session, tab_id, job)
+        };
         check_day()?;
         if request.without_air_data {
             crate::readiness::require_report_media(&app)?;
@@ -1009,31 +1020,49 @@ pub async fn collect_flight_report(
         if req.mission.end_time > Utc::now().timestamp_millis() - 60000 {
             return Err("请等待飞行结束并完成上传至少 1 分钟。".into());
         }
+        report("正在核对本地报告资料…");
         let cache_root = root(&app)?;
-        let cached_air = if req.without_air_data { None } else { cache::air(&cache_root, &req.mission, Utc::now().timestamp_millis()) };
+        let cached_air = if req.without_air_data { None } else {
+            let dir = cache_root.clone();
+            let mission = req.mission.clone();
+            let guard = crate::data_reset::access(&app)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let _access = guard;
+                cache::air(&dir, &mission, Utc::now().timestamp_millis())
+            }).await.map_err(|e| e.to_string())?
+        };
         let reuse_air = cached_air.is_some();
         let air: AirData = if req.without_air_data {
             AirData { url: String::new(), mission_id: 0, unit: String::new(), points: vec![], channels: HashMap::new(), chart: None }
-        } else if let Some(air) = cached_air { air } else { serde_json::from_value(
-            read(
+        } else if let Some(air) = cached_air { air } else {
+            report("正在读取可飞采样、PM2.5 轨迹图和曲线，请保持平台页面打开…");
+            let value = read(
                 req.sniff_session.clone().ok_or("请选择可飞页面")?,
                 req.sniff_tab_id.ok_or("请选择可飞页面")?,
                 json!({"type":"flight-airins","missionId":req.mission.mission_id,"captureChart":true,"chunkMapOriginal":true}),
-            ).await?,
-        )
-        .map_err(|e| format!("可飞格式错误：{e}"))? };
+            ).await?;
+            serde_json::from_value(value).map_err(|e| format!("可飞格式错误：{e}"))?
+        };
         if !req.without_air_data && air.chart.as_ref().is_none_or(|c| c.map.is_none()) {
             return Err("未取得可飞 PM2.5 浓度轨迹图，请更新并重新加载浏览器插件后重试".into());
         }
         // Normalize verified maps before preview and caching.
-        let (air, resized_map) = tauri::async_runtime::spawn_blocking(move || {
-            let mut air = air;
-            let resized = air_chart::prepare_report_map(&mut air)?;
-            Ok::<_, String>((air, resized))
-        }).await.map_err(|e| e.to_string())??;
-        if !req.without_air_data && (!reuse_air || resized_map) {
-            cache::store_air(&cache_root, &req.mission, &air, Utc::now().timestamp_millis())?;
-        }
+        let air = if req.without_air_data { air } else {
+            report("正在校验可飞采样和轨迹图…");
+            let dir = cache_root.clone();
+            let mission = req.mission.clone();
+            let guard = crate::data_reset::access(&app)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let _access = guard;
+                let mut air = air;
+                let resized = air_chart::prepare_report_map(&mut air)?;
+                if !reuse_air || resized {
+                    cache::store_air(&dir, &mission, &air, Utc::now().timestamp_millis())?;
+                }
+                Ok::<_, String>(air)
+            }).await.map_err(|e| e.to_string())??
+        };
+        report("正在核对司空航次与媒体目录，工作页繁忙时最多排队 2 分钟…");
         let media = if req.no_media {
             // A missing media folder is not evidence of zero photos. Only an exact
             // persisted FlightHub execution receipt can authorize an empty report.
@@ -1057,7 +1086,6 @@ pub async fn collect_flight_report(
                 req.dji_tab_id,
                 json!({"type":"flight-dji-list","startTime":req.mission.start_time,"endTime":req.mission.end_time,"folderId":folder_id,"mediaKey":media_key}),
             ).await?;
-            media_tab_open = media_value["files"].as_array().is_some_and(|files| !files.is_empty());
             if media_value["matchedStartTime"].as_i64() != Some(req.mission.start_time) {
                 return Err("浏览器插件尚不支持按时间自动匹配，请更新并重新加载插件后重试。".into());
             }
@@ -1073,17 +1101,25 @@ pub async fn collect_flight_report(
             media
         };
         if !req.without_air_data { source(&air.url, false)?; }
-        let cached_photos = cache::photos(&cache_root, &req.mission, &media, Utc::now().timestamp_millis());
+        report("正在核对本地照片与司空清单…");
+        let cached_photos = {
+            let dir = cache_root.clone();
+            let mission = req.mission.clone();
+            let listing = media.clone();
+            let guard = crate::data_reset::access(&app)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let _access = guard;
+                cache::photos(&dir, &mission, &listing, Utc::now().timestamp_millis())
+            }).await.map_err(|e| e.to_string())?
+        };
         let reuse_photos = cached_photos.is_some();
-        if reuse_photos && media_tab_open {
-            bridge.request(req.dji_session.clone(), req.dji_tab_id,
-                json!({"type":"flight-dji-list", "mediaKey":media_key(req), "closeOnly":true})).await?;
-            media_tab_open = false;
-        }
+        // Dropping MediaCollection lets the next idle heartbeat release the page,
+        // including cache hits, cancellation and failures between photos.
         let mut photos = cached_photos.unwrap_or_default();
         let media_key = media_key(req);
         for (index, name) in media.files.iter().enumerate().filter(|_| !reuse_photos) {
             check_day()?;
+            report(&format!("正在读取司空照片，第 {} 张，共 {} 张…", index + 1, media.files.len()));
             let t = photo_time(name)?;
             if t < req.mission.start_time - 300000 || t > req.mission.end_time + 300000 {
                 return Err("照片不属于本次飞行，已停止采集。".into());
@@ -1093,7 +1129,6 @@ pub async fn collect_flight_report(
                 req.dji_tab_id,
                 json!({"type":"flight-dji-image","name":name,"page":media.file_pages.get(name),"mediaKey":media_key,"closeAfter":index + 1 == media.files.len(),"rootFolderId":media.root_folder_id}),
             ).await?;
-            if index + 1 == media.files.len() { media_tab_open = false; }
             if !same_media_folder(v["url"].as_str().unwrap_or_default(), &media.url) || v["folder"] != media.folder || v["name"] != *name {
                 return Err("采集期间司空页面发生变化，请重试。".into());
             }
@@ -1112,19 +1147,29 @@ pub async fn collect_flight_report(
             media,
             photos,
         };
-        validate(&data, Utc::now().timestamp_millis())?;
-        if !reuse_photos { cache::store_photos(&cache_root, &data)?; }
+        report("正在校验并缓存报告资料…");
+        let guard = crate::data_reset::access(&app)?;
+        let (data, stats) = tauri::async_runtime::spawn_blocking(move || {
+            let _access = guard;
+            let stats = validate(&data, Utc::now().timestamp_millis())?;
+            if !reuse_photos { cache::store_photos(&cache_root, &data)?; }
+            Ok::<_, String>((data, stats))
+        }).await.map_err(|e| e.to_string())??;
         crate::runtime_log::record(&app, "info", "report", "collect_flight_report.cache",
             "巡查报告本地资料复用完成",
             json!({"airReused":reuse_air,"photosReused":reuse_photos,"photoCount":data.photos.len()}));
-        Ok(data)
-    }.await;
-    if result.is_err() && media_tab_open {
-        // Local validation or midnight can stop the collection between photos.
-        // The close-only command never opens a replacement media page.
-        let _ = bridge.request(req.dji_session.clone(), req.dji_tab_id,
-            json!({"type":"flight-dji-list", "mediaKey":media_key(req), "closeOnly":true})).await;
-    }
+        builder.finish(id, data, stats.is_some_and(|s| s.max == 0.0))
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancelled => {
+            crate::runtime_log::record(&app, "info", "report", "collect_flight_report.cancelled",
+                "已取消巡查报告采集", json!({"missionId":req.mission.mission_id}));
+            return Err("已取消本次报告资料读取。".into());
+        }
+        result = collect => result,
+    };
+    if result.is_err() { builder.discard(id); }
     crate::runtime_log::record(
         &app,
         if result.is_ok() { "info" } else { "error" },
@@ -1345,14 +1390,15 @@ fn photo_auto_description(p: &Photo, f: &evidence::PhotoFacts) -> String {
 }
 fn build_docx(
     data: &Collected,
-    charts: &[String; 2],
+    charts: &[String],
     issued: i64,
 ) -> Result<Vec<u8>, String> {
     let stats = validate(data, issued)?;
     let issue_number = flight_issue_number(data.mission.start_time)?;
-    // Chart inputs remain validated for compatibility; the report uses a
-    // compact statistics table and the reference layout for field photos.
+    // Legacy fixtures may include canvas charts. Live reports use the validated
+    // Airins capture and no longer redraw or transfer two unused canvases.
     if !data.without_air_data {
+        if charts.is_empty() && data.air.chart.is_none() { return Err("缺少可飞图表资料".into()); }
         for chart in charts {
             decode_image(chart)?;
         }
@@ -1772,7 +1818,7 @@ fn persist(root: &Path, data: &Collected, charts: &[String; 2], regenerate: bool
 fn persist_flight_report(
     root: &Path,
     data: &Collected,
-    charts: &[String; 2],
+    charts: &[String],
     regenerate: bool,
     automatic: bool,
 ) -> Result<SaveOutcome, String> {
@@ -1875,11 +1921,10 @@ fn persist_flight_report(
                 "molarMass":{"so2":64.06,"no2":46.01,"co":28.01,"o3":48.0}}
         })).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         fs::write(temp.join(&name), bytes).map_err(|e| e.to_string())?;
-        fs::write(
-            temp.join("source.json"),
-            serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let mut source = std::io::BufWriter::new(fs::File::create(temp.join("source.json")).map_err(|e| e.to_string())?);
+        serde_json::to_writer_pretty(&mut source, data).map_err(|e| e.to_string())?;
+        source.flush().map_err(|e| e.to_string())?;
+        drop(source);
         fs::write(
             temp.join("summary.json"),
             serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?,
@@ -1926,12 +1971,16 @@ fn persist_flight_report(
 #[tauri::command]
 pub async fn save_flight_report(
     app: tauri::AppHandle,
-    mut data: Collected,
-    charts: [String; 2],
+    data: preview::PreviewRef,
+    builder: tauri::State<'_, preview::ReportBuilder>,
     regenerate: Option<bool>,
     automatic: Option<bool>,
 ) -> Result<SaveOutcome, String> {
     let automatic = automatic.unwrap_or(false);
+    let id = data.id;
+    let mut data = builder.material(id)?.lock_owned().await;
+    // A prior save may have consumed this preview while we waited.
+    builder.material(id)?;
     require_report_day(automatic, data.mission.start_time, Utc::now())?;
     let access = crate::data_reset::access(&app)?;
     crate::data_reset::require_generation(*access, data.data_generation)?;
@@ -1959,9 +2008,10 @@ pub async fn save_flight_report(
         )?);
         // Refresh station observations on every save, even when flight assets
         // came from cache or the preview has been open for a while.
+        let start_time = data.mission.start_time;
         if let Some(snapshot) = data.evidence.as_mut() {
             if let Some(end) = snapshot.station_day_end() {
-                require_report_day(automatic, data.mission.start_time, Utc::now())?;
+                require_report_day(automatic, start_time, Utc::now())?;
                 let (rows, url, synced_at) = crate::monitoring::report_hours(&app, &end).await
                     .map_err(|e| format!("重新读取大气站数据失败：{e}"))?;
                 snapshot.city_hours = rows.into_iter().map(|row| evidence::CityHour {
@@ -1971,23 +2021,23 @@ pub async fn save_flight_report(
                 snapshot.captured_at = Utc::now().timestamp_millis();
             }
         }
+        let writer = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             // Cancellation of the caller cannot release the guard while the
             // blocking writer is still committing files.
             let _access = access;
             air_chart::prepare_report_map(&mut data.air)?;
-            persist_flight_report(
-                &root,
-                &data,
-                &charts,
-                regenerate.unwrap_or(false),
-                automatic,
-            )
+            let saved = persist_flight_report(&root, &data, &[], regenerate.unwrap_or(false), automatic)?;
+            // Consume the preview before releasing the material lock. A waiting
+            // second save cannot create a duplicate revision from this receipt.
+            writer.state::<preview::ReportBuilder>().discard(id);
+            Ok(saved)
         })
         .await
         .map_err(|e| e.to_string())?
     }
     .await;
+    if result.is_err() && automatic { builder.discard(id); }
     crate::runtime_log::record(
         &app,
         if result.is_ok() { "info" } else { "error" },
@@ -2003,9 +2053,13 @@ pub async fn save_flight_report(
     result
 }
 #[tauri::command]
-pub fn list_flight_reports(app: tauri::AppHandle) -> Result<Vec<Summary>, String> {
-    let _access = crate::data_reset::access(&app)?;
-    read_summaries(&root(&app)?)
+pub async fn list_flight_reports(app: tauri::AppHandle) -> Result<Vec<Summary>, String> {
+    // Legacy summaries can require parsing full photo archives. A background
+    // refresh must not block WebView input during a manual collection.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _access = crate::data_reset::access(&app)?;
+        read_summaries(&root(&app)?)
+    }).await.map_err(|e| e.to_string())?
 }
 fn needs_report_source(summary: &Summary) -> bool {
     summary.issue_count.is_none()

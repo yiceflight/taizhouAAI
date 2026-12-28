@@ -112,6 +112,7 @@ pub fn clear_all_data(app: tauri::AppHandle, confirmed: bool) -> Result<ClearDat
     crate::email::clear_email_settings(&app)?;
     // Invalidate pre-reset report previews even if a later file deletion fails.
     *access += 1;
+    app.state::<crate::flight_report::preview::ReportBuilder>().clear();
     app.state::<Readiness>().reset_workspace();
     let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let runtime_log = app.state::<RuntimeLog>();

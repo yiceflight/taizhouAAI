@@ -190,6 +190,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(runtime_log::RuntimeLog::default())
         .manage(bridge::Bridge::default())
+        .manage(flight_report::preview::ReportBuilder::default())
         .manage(data_reset::DataAccess::default())
         .manage(monitoring::Monitor::default())
         .manage(flight::Flight::default())
@@ -274,6 +275,8 @@ pub fn run() {
             flight_report::list_dji_report_tasks,
             flight_report::sync_dji_report_tasks,
             flight_report::collect_flight_report,
+            flight_report::preview::discard_flight_report_preview,
+            flight_report::preview::flight_report_preview_photo,
             flight_report::save_flight_report,
             flight_report::list_flight_reports,
             flight_report::open_flight_report,

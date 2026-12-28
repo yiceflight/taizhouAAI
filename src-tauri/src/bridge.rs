@@ -56,6 +56,7 @@ const TTL: Duration = Duration::from_secs(75);
 // machines and leave Chrome tabs blank or unresponsive.
 const MAX_PARALLEL_READS: usize = 3;
 const MAX_PARALLEL_REPORTS: usize = 1;
+const MANUAL_DRAFT_NOTICE: &str = "司空工作页停在待人工处理的计划草稿，暂时无法读取任务和照片。请在 Chrome 中核对草稿，确认可以离开后返回司空计划列表，稍等片刻再重试。";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,10 +139,20 @@ struct Pending {
     tab_id: i64,
     sent: bool,
     queued_at: Instant,
-    dispatched: Option<oneshot::Sender<()>>,
+    dispatched: Option<oneshot::Sender<Result<(), String>>>,
     execution_timeout: u64,
     job: Value,
     result: oneshot::Sender<Result<Value, String>>,
+}
+impl Pending {
+    // A local refusal is not a failed browser execution or a site health result.
+    fn reject_before_dispatch(self, reason: String) {
+        if let Some(started) = self.dispatched {
+            let _ = started.send(Err(reason));
+        } else {
+            let _ = self.result.send(Err(reason));
+        }
+    }
 }
 #[derive(Default)]
 struct Inner {
@@ -156,6 +167,7 @@ struct Inner {
     retiring_workspaces: std::collections::HashSet<String>,
     media_lock: Arc<tokio::sync::Mutex<()>>,
     active_media: Option<(String, String)>,
+    media_step: tokio::sync::watch::Sender<()>,
 }
 
 pub(crate) struct MediaCollection {
@@ -164,7 +176,9 @@ pub(crate) struct MediaCollection {
 }
 impl Drop for MediaCollection {
     fn drop(&mut self) {
-        self.bridge.0.lock().unwrap().active_media = None;
+        let mut inner = self.bridge.0.lock().unwrap();
+        inner.active_media = None;
+        inner.media_step.send_replace(());
     }
 }
 #[derive(Clone)]
@@ -339,6 +353,14 @@ async fn heartbeat(
     // a form request from the previous process. Wait for its idle heartbeat.
     let release = release.filter(|_| !input.busy && !workspace_busy);
     let owner = inner.workspace_owners.get(&input.session).cloned();
+    // The operator may have opened a draft since the last heartbeat. Leave
+    // dispatched work and every other session alone, even on busy heartbeats.
+    if owner == Some(WorkspaceOwner::Manual) {
+        for (_, pending) in inner.pending.extract_if(|_, p|
+            p.session == input.session && !p.sent && report_read(&p.job)) {
+            pending.reject_before_dispatch(MANUAL_DRAFT_NOTICE.into());
+        }
+    }
     for p in inner.pending.values_mut().filter(|p| p.session == input.session && !p.sent && preflight_id(&p.job).is_some()) {
         if workspace_busy || owner.as_ref().is_some_and(|owner| !owner.allows(&p.job)) {
             p.job["queuedForWorkspace"] = json!(true);
@@ -520,14 +542,12 @@ fn dispatch(inner: &mut Inner, id: String) -> Option<Value> {
         })
     } else { Ok(()) };
     if let Err(error) = eligible {
-        let mut failed = inner.pending.remove(&id)?;
-        if let Some(started) = failed.dispatched.take() { let _ = started.send(()); }
-        let _ = failed.result.send(Err(error));
+        inner.pending.remove(&id)?.reject_before_dispatch(error);
         return None;
     }
     p.sent = true;
     p.job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + p.execution_timeout as i64 * 1000);
-    if let Some(started) = p.dispatched.take() { let _ = started.send(()); }
+    if let Some(started) = p.dispatched.take() { let _ = started.send(Ok(())); }
     let mut job = p.job.clone();
     job.as_object_mut()?.remove("preflightEventId");
     job.as_object_mut()?.remove("queuedForWorkspace");
@@ -585,6 +605,9 @@ fn claim_jobs(inner: &mut Inner, session: &str, single: bool, parallel_reports: 
 
 fn report_job(job: &Value) -> bool {
     matches!(job["type"].as_str(), Some("flight-dji-list") | Some("flight-dji-image"))
+}
+fn report_read(job: &Value) -> bool {
+    report_job(job) || job["type"] == "dji-tasks"
 }
 
 // Read-only probe: never register a browser session or deliver queued jobs.
@@ -677,15 +700,18 @@ async fn complete(
     if !authorized(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let mut inner = bridge.0.lock().unwrap();
-    if !inner
-        .pending
-        .get(&input.id)
-        .is_some_and(|p| p.session == input.session && p.sent)
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let pending = inner.pending.remove(&input.id).unwrap();
+    let (pending, next_step) = {
+        let mut inner = bridge.0.lock().unwrap();
+        if !inner.pending.get(&input.id).is_some_and(|p| p.session == input.session && p.sent) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let pending = inner.pending.remove(&input.id).unwrap();
+        let wait = report_job(&pending.job) && pending.job["closeAfter"] != true
+            && inner.active_media.as_ref().is_some_and(|(session, key)| {
+                session == &pending.session && pending.job["mediaKey"] == *key
+            });
+        (pending, wait.then(|| inner.media_step.subscribe()))
+    };
     let result = match (input.data, input.error) {
         (_, Some(error)) => Err(error.chars().take(500).collect()),
         (Some(data), None) if pending.job["type"] == "flight-dji-image" => assemble_photo(data, pending.image_base64),
@@ -693,7 +719,15 @@ async fn complete(
         (Some(data), None) => Ok(data),
         _ => Err("插件未返回采集数据。".into()),
     };
-    let _ = pending.result.send(result);
+    // The worker polls immediately after /complete returns. Let the collector
+    // validate this receipt and enqueue its next image first, or that image
+    // often waits for the next 15 s heartbeat. Never hold the bridge lock here.
+    let success = result.is_ok();
+    if pending.result.send(result).is_ok() && success {
+        if let Some(mut step) = next_step {
+            let _ = tokio::time::timeout(Duration::from_millis(800), step.changed()).await;
+        }
+    }
     Ok(Json(json!({ "ok": true })))
 }
 #[derive(Deserialize)]
@@ -723,6 +757,14 @@ async fn health_progress(State(bridge): State<Bridge>, headers: HeaderMap, Json(
 }
 
 impl Bridge {
+    pub(crate) fn check_report_workspace(&self, session: &str) -> Result<(), String> {
+        let mut inner = self.0.lock().unwrap();
+        prune(&mut inner);
+        if matches!(inner.workspace_owners.get(session), Some(WorkspaceOwner::Manual)) {
+            return Err(MANUAL_DRAFT_NOTICE.into());
+        }
+        Ok(())
+    }
     pub(crate) async fn begin_media_collection(&self, session: &str, key: String) -> MediaCollection {
         let lock = self.0.lock().unwrap().media_lock.clone();
         let guard = lock.lock_owned().await;
@@ -737,9 +779,8 @@ impl Bridge {
         let mut inner = self.0.lock().unwrap();
         let mut removed = inner.pending.extract_if(|_, p| !p.sent &&
             ((p.job["type"] == "dji-prepare" && p.job["eventId"] == event_id) || p.job["preflightEventId"] == event_id));
-        for (_, mut pending) in &mut removed {
-            if let Some(started) = pending.dispatched.take() { let _ = started.send(()); }
-            let _ = pending.result.send(Err("用户已取消本次作业".into()));
+        for (_, pending) in &mut removed {
+            pending.reject_before_dispatch("用户已取消本次作业".into());
         }
     }
     pub fn start(&self, app: tauri::AppHandle) {
@@ -997,10 +1038,16 @@ impl Bridge {
         }).collect()
     }
     pub async fn request(&self, session: String, tab_id: i64, job: Value) -> Result<Value, String> {
-        let logger = self.0.lock().unwrap().logger.clone();
+        let (logger, owner) = {
+            let inner = self.0.lock().unwrap();
+            (inner.logger.clone(), inner.workspace_owners.get(&session).cloned())
+        };
         let id = Uuid::new_v4().to_string();
         let started = Instant::now();
-        let metadata = json!({"requestId":id,"type":job["type"],"tabId":tab_id,"eventId":job["eventId"],"parameters":job});
+        let mut metadata = json!({"requestId":id,"type":job["type"],"tabId":tab_id,"eventId":job["eventId"],"parameters":job});
+        if report_read(&job) {
+            metadata["workspaceOwnerAtRequest"] = json!(owner);
+        }
         if let Some(log) = &logger {
             log.record(
                 "info",
@@ -1010,7 +1057,7 @@ impl Bridge {
                 metadata.clone(),
             );
         }
-        let result = self.request_inner(session, tab_id, job, id).await;
+        let result = self.request_inner(session, tab_id, job, id, Duration::from_secs(120)).await;
         if let Some(log) = &logger {
             let mut details = metadata;
             details["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
@@ -1029,7 +1076,7 @@ impl Bridge {
         }
         result
     }
-    async fn request_inner(&self, session: String, tab_id: i64, job: Value, id: String) -> Result<Value, String> {
+    async fn request_inner(&self, session: String, tab_id: i64, job: Value, id: String, queue_timeout: Duration) -> Result<Value, String> {
         let timeout = if health_job(&job) {
             120
         } else if job["type"] == "dji-tasks" {
@@ -1052,6 +1099,9 @@ impl Bridge {
         let (tx, rx) = oneshot::channel();
         let (started_tx, mut started_rx) = oneshot::channel();
         let wait_for_workspace;
+        let media_request = report_job(&job);
+        // Automatic report generation also waits on the task-list sync.
+        let report_read = report_read(&job);
         {
             let mut inner = self.0.lock().unwrap();
             prune(&mut inner);
@@ -1130,6 +1180,9 @@ impl Bridge {
             {
                 return Err("司空任务类型与提交标记不匹配。".into());
             }
+            if report_read && matches!(inner.workspace_owners.get(&session), Some(WorkspaceOwner::Manual)) {
+                return Err(MANUAL_DRAFT_NOTICE.into());
+            }
             let mut job = job;
             if let Some(id) = preflight_id(&job) {
                 if let Some(path) = inner.flight_db_path.as_deref() {
@@ -1148,7 +1201,9 @@ impl Bridge {
                 job["djiWorkspace"] = json!(true);
             }
             wait_for_workspace = workspace_job(&job);
-            if !wait_for_workspace { job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + 120_000); }
+            if !wait_for_workspace || report_read {
+                job["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + queue_timeout.as_millis() as i64);
+            }
             inner.pending.insert(
                 id.clone(),
                 Pending {
@@ -1163,16 +1218,30 @@ impl Bridge {
                     result: tx,
                 },
             );
+            if media_request { inner.media_step.send_replace(()); }
         }
         // A caller can close while this job waits on somebody else's draft.
         // Once delivered, keep the browser operation reserved until its receipt or expiry.
         let _queued = QueuedRequest { bridge: self, id: &id };
         // Queue waiting and actual execution have separate deadlines.
         loop {
-            match tokio::time::timeout(Duration::from_secs(120), &mut started_rx).await {
-                Ok(Ok(())) => break,
+            match tokio::time::timeout(queue_timeout, &mut started_rx).await {
+                Ok(Ok(decision)) => {
+                    decision?;
+                    break;
+                }
                 other => {
                     let mut inner = self.0.lock().unwrap();
+                    // Heartbeats can continue indefinitely behind a draft or stuck navigation.
+                    if other.is_err() && report_read {
+                        if inner.pending.get(&id).is_some_and(|p| p.sent) { break; }
+                        inner.pending.remove(&id);
+                        return Err(match inner.workspace_owners.get(&session) {
+                            Some(WorkspaceOwner::Draft { .. } | WorkspaceOwner::Manual) =>
+                                "司空资料读取排队超时，工作页有待处理的巡查计划，请核对计划状态后重试。",
+                            _ => "司空资料读取排队超过 2 分钟，请检查司空工作页是否加载完成后重试。",
+                        }.into());
+                    }
                     if other.is_err() && wait_for_workspace && inner.clients.get(&session).is_some_and(|c| c.last_seen.elapsed() < TTL) {
                         continue;
                     }
@@ -1349,7 +1418,9 @@ mod tests {
             let beat = |owner| heartbeat(State(bridge.clone()), headers.clone(), Json(serde_json::from_value(json!({
                 "session":session,"version":crate::readiness::MIN_VERSION,"tabs":[],"parallelReads":true,"djiWorkspaceOwner":owner,
             })).unwrap()));
-            let _tasks = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "list", json!({"type":"dji-tasks"}));
+            assert!(beat(Value::Null).await.unwrap().0["jobs"].as_array().unwrap().is_empty());
+            let mut tasks = Box::pin(bridge.request(session.clone(), -1, json!({"type":"dji-tasks"})));
+            assert!(tokio::time::timeout(Duration::from_millis(5), &mut tasks).await.is_err());
             let _map = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "map", json!({"type":"jiangsu-hourly"}));
             let _health = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "login", json!({"type":"site-health","djiWorkspace":true}));
             let response = beat(json!({"kind":"manual"})).await.unwrap().0;
@@ -1359,9 +1430,111 @@ mod tests {
             assert!(jobs.iter().any(|j| j["id"] == "map"));
             assert!(response["releaseDjiWorkspaceOwner"].is_null());
             assert_eq!(response["djiWorkspaceSupported"], true);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1), tasks).await.unwrap().unwrap_err(), MANUAL_DRAFT_NOTICE);
+            assert_eq!(bridge.check_report_workspace(&session).unwrap_err(), MANUAL_DRAFT_NOTICE);
+            for job in [json!({"type":"flight-dji-list", "mediaKey":"a"}),
+                json!({"type":"flight-dji-image", "mediaKey":"a"}), json!({"type":"dji-tasks"})] {
+                let result = tokio::time::timeout(Duration::from_secs(1), bridge.request(session.clone(), -1, job)).await.unwrap();
+                assert_eq!(result.unwrap_err(), MANUAL_DRAFT_NOTICE);
+            }
             bridge.0.lock().unwrap().pending.remove("login");
             assert!(beat(json!({"kind":"manual"})).await.unwrap().0["jobs"].as_array().unwrap().is_empty());
-            assert_eq!(beat(Value::Null).await.unwrap().0["jobs"][0]["id"], "list");
+            assert!(beat(Value::Null).await.unwrap().0["jobs"].as_array().unwrap().is_empty());
+            bridge.check_report_workspace(&session).unwrap();
+            let _retry = queue_fixture(&mut bridge.0.lock().unwrap(), &session, "retry", json!({"type":"flight-dji-list"}));
+            assert_eq!(beat(Value::Null).await.unwrap().0["jobs"][0]["id"], "retry");
+        });
+    }
+
+    #[test]
+    fn manual_takeover_on_busy_heartbeat_rejects_only_undelivered_report_reads_in_that_session() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let session = Uuid::new_v4().to_string();
+            let mut headers = HeaderMap::new();
+            for (key, value) in [("origin", ORIGIN), ("host", ADDRESS), ("x-taizhou-bridge", "1")] {
+                headers.insert(key, value.parse().unwrap());
+            }
+            let mut queued = {
+                let mut inner = bridge.0.lock().unwrap();
+                let queued = queue_fixture(&mut inner, &session, "list", json!({"type":"flight-dji-list"}));
+                let _sent = queue_fixture(&mut inner, &session, "sent", json!({"type":"flight-dji-image"}));
+                inner.pending.get_mut("sent").unwrap().sent = true;
+                let _other = queue_fixture(&mut inner, "other", "other", json!({"type":"dji-tasks"}));
+                let _status = queue_fixture(&mut inner, &session, "status", json!({"type":"dji-status"}));
+                queued
+            };
+            let response = heartbeat(State(bridge.clone()), headers, Json(serde_json::from_value(json!({
+                "session":session,"version":crate::readiness::MIN_VERSION,"tabs":[],"busy":true,
+                "djiWorkspaceOwner":{"kind":"manual"},
+            })).unwrap())).await.unwrap().0;
+            assert!(response["jobs"].as_array().unwrap().is_empty());
+            assert!(response["releaseDjiWorkspaceOwner"].is_null());
+            assert_eq!(queued.try_recv().unwrap().unwrap_err(), MANUAL_DRAFT_NOTICE);
+            let inner = bridge.0.lock().unwrap();
+            assert_eq!(inner.pending.len(), 3);
+            assert!(inner.pending["sent"].sent);
+            assert!(!inner.pending["other"].sent);
+            assert!(!inner.pending["status"].sent);
+        });
+    }
+
+    #[test]
+    fn report_queue_expires_even_with_live_heartbeat_and_preserves_flight_draft() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let session = Uuid::new_v4().to_string();
+            {
+                let mut inner = bridge.0.lock().unwrap();
+                inner.clients.insert(session.clone(), Client {
+                    version: crate::readiness::MIN_VERSION.into(), tabs: vec![],
+                    last_seen: Instant::now(), activity: WorkerActivity::default(),
+                });
+                inner.workspace_owners.insert(session.clone(), WorkspaceOwner::Draft { event_id: "active".into() });
+            }
+            for job in [json!({"type":"flight-dji-list", "mediaKey":"a"}),
+                json!({"type":"flight-dji-image", "mediaKey":"a"}), json!({"type":"dji-tasks"})] {
+                let request = bridge.request_inner(session.clone(), -1, job,
+                    Uuid::new_v4().to_string(), Duration::from_millis(10));
+                let err = tokio::time::timeout(Duration::from_secs(1), request).await.unwrap().unwrap_err();
+                assert!(err.contains("排队超时"));
+                let inner = bridge.0.lock().unwrap();
+                assert!(inner.pending.is_empty());
+                assert_eq!(inner.workspace_owners[&session], WorkspaceOwner::Draft { event_id: "active".into() });
+            }
+        });
+    }
+
+    #[test]
+    fn next_photo_is_ready_before_completion_wakes_the_worker() {
+        tauri::async_runtime::block_on(async {
+            let bridge = Bridge::default();
+            let session = Uuid::new_v4().to_string();
+            let _lease = bridge.begin_media_collection(&session, "a".into()).await;
+            let mut headers = HeaderMap::new();
+            for (key, value) in [("origin", ORIGIN), ("host", ADDRESS), ("x-taizhou-bridge", "1")] {
+                headers.insert(key, value.parse().unwrap());
+            }
+            let receipt = {
+                let mut inner = bridge.0.lock().unwrap();
+                inner.clients.insert(session.clone(), Client {
+                    version: crate::readiness::MIN_VERSION.into(), tabs: vec![],
+                    last_seen: Instant::now(), activity: WorkerActivity::default(),
+                });
+                let receipt = queue_fixture(&mut inner, &session, "list", json!({"type":"flight-dji-list","mediaKey":"a"}));
+                dispatch(&mut inner, "list".into()).unwrap();
+                receipt
+            };
+            let mut response = Box::pin(complete(State(bridge.clone()), headers, Json(Completion {
+                session: session.clone(), id: "list".into(), data: Some(json!({"files":["one"]})), error: None,
+            })));
+            assert!(tokio::time::timeout(Duration::from_millis(5), &mut response).await.is_err());
+            assert!(receipt.await.unwrap().is_ok());
+            let mut image = Box::pin(bridge.request(session.clone(), 1, json!({"type":"flight-dji-image","mediaKey":"a"})));
+            assert!(tokio::time::timeout(Duration::from_millis(5), &mut image).await.is_err());
+            let _ = tokio::time::timeout(Duration::from_millis(100), response).await.unwrap().unwrap();
+            let next = claim_parallel_reads(&mut bridge.0.lock().unwrap(), &session, false);
+            assert_eq!(next[0]["type"], "flight-dji-image");
         });
     }
 
@@ -1548,7 +1721,7 @@ mod tests {
         assert_eq!(reads.len(), MAX_PARALLEL_READS);
         assert!(reads.iter().all(|job| read_job(job) && job["expiresAt"].as_i64().unwrap() > chrono::Utc::now().timestamp_millis() + 30_000));
         assert!(!inner.pending["1"].sent, "a second submit must wait");
-        assert!(receivers[2].try_recv().is_ok(), "execution timer starts on delivery");
+        assert_eq!(receivers[2].try_recv().unwrap(), Ok(()), "execution timer starts on delivery");
         assert!(claim_parallel_reads(&mut inner, "a", false).is_empty());
         inner.pending.remove("0");
         let next = claim_parallel_reads(&mut inner, "a", false);
@@ -1558,7 +1731,7 @@ mod tests {
     #[test]
     fn automatic_report_read_that_aged_in_the_queue_never_reaches_the_plugin() {
         let mut inner = Inner::default();
-        let (result, mut receipt) = oneshot::channel();
+        let (result, _receipt) = oneshot::channel();
         let (started, mut waiter) = oneshot::channel();
         let old_start = (chrono::Utc::now() - chrono::Duration::days(2)).timestamp_millis();
         inner.pending.insert("photo".into(), Pending {
@@ -1567,8 +1740,7 @@ mod tests {
             job: json!({"type":"flight-dji-image","automaticReportStart":old_start}), result,
         });
         assert!(claim_jobs(&mut inner, "a", true, false).is_empty());
-        assert!(waiter.try_recv().is_ok());
-        assert!(receipt.try_recv().unwrap().unwrap_err().contains("跨日"));
+        assert!(waiter.try_recv().unwrap().unwrap_err().contains("跨日"));
         assert!(inner.pending.is_empty());
     }
 
@@ -1796,7 +1968,7 @@ mod tests {
             }
             let pending = bridge.0.lock().unwrap().pending.drain().next().unwrap().1;
             assert_eq!(pending.tab_id, -1);
-            pending.dispatched.unwrap().send(()).unwrap();
+            pending.dispatched.unwrap().send(Ok(())).unwrap();
             pending.result.send(Ok(json!({"opened":true}))).unwrap();
             assert_eq!(task.await.unwrap().unwrap()["opened"], true);
         });
@@ -1846,7 +2018,7 @@ mod tests {
                 let pending = bridge.0.lock().unwrap().pending.drain().next().unwrap().1;
                 assert_eq!(pending.tab_id, -1);
                 assert_eq!(pending.job["type"], kind);
-                pending.dispatched.unwrap().send(()).unwrap();
+                pending.dispatched.unwrap().send(Ok(())).unwrap();
                 pending.result.send(Ok(json!({"state":"ready"}))).unwrap();
                 assert_eq!(task.await.unwrap().unwrap()["state"], "ready");
             }
@@ -1880,7 +2052,7 @@ mod tests {
                 assert_eq!(pending.tab_id, -1);
                 assert_eq!(pending.job["cursor"], job["cursor"]);
                 assert_eq!(pending.job["includeHistory"], job["includeHistory"]);
-                pending.dispatched.unwrap().send(()).unwrap();
+                pending.dispatched.unwrap().send(Ok(())).unwrap();
                 pending.result.send(Ok(json!({"tasks":[]}))).unwrap();
                 assert_eq!(request.await.unwrap(), json!({"tasks":[]}));
             }

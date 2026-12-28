@@ -110,7 +110,6 @@ h1 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 .notice.success { border-color: #bdd8c6; background: #eff7f1; color: #2d6545; }
 .notice > strong { display: block; margin-bottom: 4px; }
 .notice .secondary-button { margin-top: 8px; }
-.diagnostic-report-notice { margin-top: 14px; }
 .health-list { border-top: 1px solid #e2eae4; }
 .health-row { display: grid; grid-template-columns: 28px minmax(0,1fr) auto auto; align-items: center; gap: 13px; padding: 18px 0; border-bottom: 1px solid #e2eae4; }
 .site-number { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: #edf2ee; color: #5f7568; font-size: 12px; }
@@ -257,6 +256,10 @@ h1 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 .settings-input input { width: 100%; min-width: 0; border: 0; padding: 10px 12px; color: #243d33; background: transparent; outline: none; font-variant-numeric: tabular-nums; }
 .settings-input span { padding-right: 12px; white-space: nowrap; font-size: 12px; color: #718175; }
 .settings-help { margin-top: 10px; }
+.diagnostic-report-section > details { margin-top: 14px; }
+.diagnostic-report-section ol { margin: 8px 0 0; padding-left: 24px; line-height: 1.65; overflow-wrap: anywhere; }
+.diagnostic-report-section > .secondary-button { display: block; margin-top: 14px; }
+.diagnostic-report-notice { margin-top: 14px; }
 .email-recipient-field { min-width: 0; }
 .email-recipient-field > label { margin-bottom: 8px; }
 .email-recipient-input { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 42px; padding: 6px 8px; border: 1px solid #cbdcd1; border-radius: 6px; background: #fff; }

@@ -65,13 +65,16 @@ pub(super) fn photos(root: &Path, mission: &Mission, media: &Media, now: i64) ->
         Some(data.photos)
     })
 }
-fn write(root: &Path, data: &Collected, kind: &str) -> Result<(), String> {
+fn write(root: &Path, mission: &Mission, data: &impl Serialize, kind: &str) -> Result<(), String> {
     let dir = root.join(".cache");
     fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
     let temp = dir.join(format!("{}.tmp", Uuid::new_v4()));
     let result = (|| {
-        fs::write(&temp, serde_json::to_vec(data).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        fs::rename(&temp, dir.join(format!("{}-{kind}.json", key(&data.mission)))).map_err(|e|e.to_string())
+        let mut file = std::io::BufWriter::new(fs::File::create(&temp).map_err(|e| e.to_string())?);
+        serde_json::to_writer(&mut file, data).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        drop(file);
+        fs::rename(&temp, dir.join(format!("{}-{kind}.json", key(mission)))).map_err(|e|e.to_string())
     })();
     if result.is_err() { let _ = fs::remove_file(temp); }
     result
@@ -79,16 +82,23 @@ fn write(root: &Path, data: &Collected, kind: &str) -> Result<(), String> {
 pub(super) fn store_air(root: &Path, mission: &Mission, air: &AirData, now: i64) -> Result<(), String> {
     let data = air_only(mission, air.clone());
     validate(&data, now)?;
-    write(root, &data, "air")
+    write(root, &data.mission, &data, "air")
 }
 pub(super) fn store_photos(root: &Path, data: &Collected) -> Result<(), String> {
-    let mut data = data.clone();
-    data.evidence = None;
-    data.data_generation = None;
-    data.local_event_id = None;
-    data.without_air_data = true;
-    data.air = AirData { url: String::new(), mission_id: 0, unit: String::new(), points: vec![], channels: HashMap::new(), chart: None };
-    write(root, &data, "photos")
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PhotoCache<'a> {
+        without_air_data: bool,
+        mission: &'a Mission,
+        media: &'a Media,
+        photos: &'a [Photo],
+        air: AirData,
+    }
+    let entry = PhotoCache {
+        without_air_data: true, mission: &data.mission, media: &data.media, photos: &data.photos,
+        air: AirData { url: String::new(), mission_id: 0, unit: String::new(), points: vec![], channels: HashMap::new(), chart: None },
+    };
+    write(root, &data.mission, &entry, "photos")
 }
 
 #[cfg(test)]
@@ -189,7 +199,7 @@ mod tests {
         let word = fs::read(&saved.path).unwrap();
         for method in ["airins-export-full-v1", "airins-export-crop-v1"] {
             data.air.chart.as_mut().unwrap().map.as_mut().unwrap().method = method.into();
-            write(root, &data, "air").unwrap();
+            write(root, &data.mission, &data, "air").unwrap();
             fs::write(report_dir.join("source.json"), serde_json::to_vec(&data).unwrap()).unwrap();
             assert!(air(root, &data.mission, now).is_none());
             assert!(air_chart::prepare_report_map(&mut data.air).is_err());

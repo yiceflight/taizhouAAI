@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { associateAirinsMission, readAirinsHistory, type MissionPage } from '../lib/airinsHistory';
 import { ReportEmailDialog } from './ReportEmailDialog';
 import { usePatrolUnread } from '../lib/usePatrolUnread';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { autoEmailDecision, readEmailSkips, saveEmailSkips, skipNotices } from '../lib/reportEmail';
 import { tabKey, type BrowserTab, type StationReadings } from '../lib/workspace';
-import { DJI_MEDIA_URL, DJI_PLAN_URL, airinsMissionUrl, beijingTime, djiMediaFolderUrl, flightCharts, isTodayPatrolTask, shanghaiDay, localFlightDisplay, preparationRetryAt, localFlightTimeDisplay, localFlightMission, flightMinuteTime, localFlightOriginLabel, missionOriginLabel, patrolTasks, visibleReportTasks, type DjiTask, type Mission, type PatrolTask, type CollectedFlight, type FlightSummary, type LocalFlightEvent } from '../lib/flightReport';
+import { DJI_MEDIA_URL, DJI_PLAN_URL, airinsMissionUrl, beijingTime, djiMediaFolderUrl, isTodayPatrolTask, shanghaiDay, localFlightDisplay, preparationRetryAt, localFlightTimeDisplay, localFlightMission, flightMinuteTime, localFlightOriginLabel, missionOriginLabel, patrolTasks, visibleReportTasks, type DjiTask, type Mission, type PatrolTask, type CollectedFlight, type FlightSummary, type LocalFlightEvent } from '../lib/flightReport';
 import { currentWeatherText, rainfallText, type WeatherCheck } from '../lib/weather';
 import type { EmailSettings } from '../lib/email';
 import { recordFrontendError, reportFailureDetail } from '../lib/diagnostics';
@@ -105,6 +105,48 @@ async function sendSavedReportEmail(reportId: string): Promise<string> {
   });
 }
 
+function discardPreview(id: number) {
+  void invoke('discard_flight_report_preview', { id }).catch(e => recordFrontendError('report.discard_failed', e));
+}
+
+function ReportProgress({ message }: { message: string }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <p className="notice"><span role="status">{message}</span> <span className="muted">已用 {seconds} 秒</span></p>;
+}
+
+function FlightPhotos({ preview }: { preview: CollectedFlight }) {
+  const [expanded, setExpanded] = useState(false);
+  const [index, setIndex] = useState(0);
+  const [image, setImage] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!expanded || !preview.photos.length) return;
+    let current = true;
+    setError(''); setImage('');
+    void invoke<string>('flight_report_preview_photo', { id: preview.id, index })
+      .then(url => { if (current) setImage(url); })
+      .catch(e => { if (current) setError(String(e)); });
+    return () => { current = false; };
+  }, [expanded, index, preview]);
+  return <details className="flight-preview" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>查看照片与来源</summary><p>{preview.folder}</p>
+    {expanded && preview.photos.length > 0 && <>
+      <div className="button-row">
+        <button className="text-button" disabled={!index || (!image && !error)} onClick={() => setIndex(index - 1)}>上一张</button>
+        <span>{index + 1} / {preview.photos.length}</span>
+        <button className="text-button" disabled={index + 1 === preview.photos.length || (!image && !error)} onClick={() => setIndex(index + 1)}>下一张</button>
+      </div>
+      <figure>{image ? <img src={image} alt={preview.photos[index]} /> : <p>{error || '正在读取照片预览…'}</p>}
+        <figcaption>{preview.photos[index]}</figcaption></figure>
+    </>}
+  </details>;
+}
+
 type Props = { onSettings?: () => void; onUnreadChange?: (unread: boolean) => void; onReportIssue?: () => void; tabs: BrowserTab[]; ready: boolean; mediaReady?: boolean; active?: boolean; onPrepare: () => void; openMedia: () => void; openAir: () => void; openLink?: (url: string) => void; flightEvent?: LocalFlightEvent | null; flightRecords?: LocalFlightEvent[]; tasksClearedAt?: number | null; dataResetKey?: number; };
 export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, tabs, ready, mediaReady = ready, active = true, onPrepare, openMedia, openAir, openLink, flightEvent, flightRecords, tasksClearedAt, dataResetKey = 0 }: Props) {
   const dataResetRef = useRef(dataResetKey);
@@ -157,10 +199,20 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
     builder.current?.showModal();
     return () => { opener?.focus(); };
   }, [selected]);
+  const readingId = useRef<number | null>(null);
+  const cancelRead = () => {
+    if (readingId.current !== null) discardPreview(readingId.current);
+    readingId.current = null;
+    builderRequest.current++;
+    lock.current = false; manualRequest.current = null; manualActive.current = false;
+    setBusy(false); setMessage('已取消读取，可以重新匹配资料。'); setError('');
+  };
   const closeBuilder = () => {
-    if (lock.current) return;
-    builderRequest.current++; selectedRef.current = null;
-    lock.current = false; manualRequest.current = null; manualActive.current = false; setBusy(false);
+    if (lock.current && preview) return;
+    if (lock.current) cancelRead();
+    else builderRequest.current++;
+    if (preview) discardPreview(preview.id);
+    selectedRef.current = null;
     setSelected(null); setPreview(null); setMessage(''); setError('');
   };
   const air = tabs.filter(t => { try { const u = new URL(t.url); return u.origin === 'https://aai.airins.cn' && u.pathname.startsWith('/sniff') && t.status === 'complete'; } catch { return false; } });
@@ -175,7 +227,15 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
   const sourceKey = selectedAir ? tabKey(selectedAir) : '';
   const missionSource = useRef(sourceKey);
   missionSource.current = sourceKey;
-  useEffect(() => { setMissions([]); if (!preview && !withoutAirData) setSelected(null); setTotal(0); setLoaded(false); }, [sourceKey]);
+  useEffect(() => {
+    setMissions([]); setTotal(0); setLoaded(false);
+    if (preview || withoutAirData) return;
+    if (lock.current) {
+      cancelRead();
+      setMessage('任务页面已变化，请重新选择任务。');
+    }
+    setSelected(null);
+  }, [sourceKey]);
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
@@ -327,18 +387,23 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
             const mission = actual ? { ...task.mission!, startTime: actual.startTime, endTime: actual.endTime } : task.mission!;
             if (mission.missionId && (!ready || !selectedAir)) throw new Error('等待可飞连接恢复后收录已关联采样');
             const skipAir = !mission.missionId;
-            const data = await invoke<CollectedFlight>('collect_flight_report', { request: {
+            const progress = new Channel<string>(message => {
+              if (revision === dataResetRef.current) setAutoStatus(state => ({ ...state, [task.key]: message }));
+            });
+            const data = await invoke<CollectedFlight>('collect_flight_report', { progress, request: {
               automatic: true, djiSession: platform.session, djiTabId: platform.id,
               mediaKey: task.djiTask?.taskId ?? task.key,
               localEventId: task.localEvent?.id ?? task.report?.localEventId ?? null, withoutAirData: skipAir, noMedia: !!task.djiTask?.noMedia,
               ...(!skipAir ? { sniffSession: selectedAir!.session, sniffTabId: selectedAir!.id } : {}), mission,
-            } });
+            } }).finally(() => { progress.onmessage = () => {}; });
             if (revision !== dataResetRef.current) return;
             if (!isTodayPatrolTask(task)) {
+              discardPreview(data.id);
               setAutoStatus(state => ({ ...state, [task.key]: '已跨日，可手动生成报告。' }));
               return;
             }
-            const { firstSave, station, ...report } = await invoke<SaveOutcome>('save_flight_report', { automatic: true, data, charts: flightCharts(data), regenerate: !!task.report });
+            setAutoStatus(state => ({ ...state, [task.key]: '正在生成并保存 Word 快报…' }));
+            const { firstSave, station, ...report } = await invoke<SaveOutcome>('save_flight_report', { automatic: true, data, regenerate: !!task.report });
             if (revision !== dataResetRef.current) return;
             showSavedReport(report, task.report);
             mediaBlocked.current.delete(task.key);
@@ -383,6 +448,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
   useEffect(() => {
     if (dataResetRef.current === dataResetKey) return;
     dataResetRef.current = dataResetKey;
+    readingId.current = null;
     builderRequest.current++; selectedRef.current = null;
     if (manualActive.current) { lock.current = false; manualRequest.current = null; manualActive.current = false; setBusy(false); }
     setSelected(null); setPreview(null); setRegenerating(null); setLocalEventId(null);
@@ -459,9 +525,14 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       const matchedDjiTask = selectedDjiTask?.mission.startTime === mission.startTime && selectedDjiTask?.mission.endTime === mission.endTime ? selectedDjiTask : null;
       const task = matchedDjiTask ? allTasks.find(item => item.djiTask?.taskId === matchedDjiTask.taskId && item.djiTask?.mission.startTime === mission.startTime && item.djiTask?.mission.endTime === mission.endTime) : undefined;
       let data: CollectedFlight;
+      const progress = new Channel<string>(message => {
+        if (current() && readingId.current === progress.id) setMessage(message);
+      });
+      readingId.current = progress.id;
       try {
-        data = await invoke<CollectedFlight>('collect_flight_report', { request: { djiSession: selectedDji.session, djiTabId: selectedDji.id, mediaKey: matchedDjiTask?.taskId ?? `mission-${mission.startTime}-${mission.endTime}`, ...(matchedDjiTask?.noMedia && matchedDjiTask.mediaReady ? { noMedia: true } : {}), localEventId, ...(skipAir ? { withoutAirData: true } : { sniffSession: selectedAir!.session, sniffTabId: selectedAir!.id }), mission } });
+        data = await invoke<CollectedFlight>('collect_flight_report', { progress, request: { djiSession: selectedDji.session, djiTabId: selectedDji.id, mediaKey: matchedDjiTask?.taskId ?? `mission-${mission.startTime}-${mission.endTime}`, ...(matchedDjiTask?.noMedia && matchedDjiTask.mediaReady ? { noMedia: true } : {}), localEventId, ...(skipAir ? { withoutAirData: true } : { sniffSession: selectedAir!.session, sniffTabId: selectedAir!.id }), mission } });
       } catch (e) {
+        if (!current()) return;
         recordFrontendError('report.manual_failed', e, reportFailureDetail(task ?? { key: `mission-${mission.startTime}-${mission.endTime}`, mission, djiTask: matchedDjiTask ?? undefined }, e));
         if (current() && task && task.djiTask?.mediaReady && /司空媒体无照片：|司空媒体解析失败|照片尚未上传|尚无 Immediate-Media/.test(String(e))) {
           mediaBlocked.current.set(task.key, mediaFingerprint(task));
@@ -477,16 +548,18 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
           return;
         }
         throw e;
+      } finally {
+        if (readingId.current === progress.id) readingId.current = null;
       }
-      if (!current()) return;
+      if (!current()) { discardPreview(data.id); return; }
       if (task) { mediaBlocked.current.delete(task.key); setAutoStatus(state => ({ ...state, [task.key]: '' })); }
-      if (!skipAir && missionSource.current !== key) { setMessage('任务页面已变化，请重新选择任务。'); return; }
+      if (!skipAir && missionSource.current !== key) { discardPreview(data.id); setMessage('任务页面已变化，请重新选择任务。'); return; }
       setPreview(data); setMessage(skipAir && !withoutAirData ? '已查询该航次的可飞历史任务，未找到匹配采样。' : '资料读取完成，请核对后生成 Word 快报。');
     });
   };
   const save = () => { if (!preview) return; void run(async current => {
-    const charts = flightCharts(preview);
-    const report = await invoke<FlightSummary>('save_flight_report', { data: preview, charts, regenerate: !!regenerating });
+    setMessage('正在刷新大气站数据并生成 Word 快报…');
+    const report = await invoke<FlightSummary>('save_flight_report', { data: preview, regenerate: !!regenerating });
     if (!current()) return;
     showSavedReport(report, regenerating);
     selectedRef.current = null; setSelected(null); setPreview(null);
@@ -611,7 +684,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
       });
       setEmailReport(null); setError(''); setMessage(`阿里云已接收发往 ${to} 的报告邮件，最终投递状态请查看发送详情。`); }} />}
     {selected && <dialog ref={builder} className="settings-dialog report-dialog" aria-labelledby="report-dialog-title" onCancel={event => { event.preventDefault(); closeBuilder(); }}>
-      <div className="settings-header"><div><h3 id="report-dialog-title">{regenerating ? '重新生成巡飞报告' : '生成巡飞报告'}</h3><p>{preview?.mission.missionName ?? flightName}{selected.missionId ? ` · 任务编号 ${selected.missionId}` : ''}</p></div><button className="text-button" disabled={busy} onClick={closeBuilder} aria-label="关闭生成报告弹窗">关闭</button></div>
+      <div className="settings-header"><div><h3 id="report-dialog-title">{regenerating ? '重新生成巡飞报告' : '生成巡飞报告'}</h3><p>{preview?.mission.missionName ?? flightName}{selected.missionId ? ` · 任务编号 ${selected.missionId}` : ''}</p></div><button className="text-button" disabled={busy && !!preview} onClick={closeBuilder} aria-label="关闭生成报告弹窗">关闭</button></div>
       <div className="report-dialog-body report-builder" aria-busy={busy}>
         <ol className="setup-steps compact">{['按时间匹配资料', '生成 Word 快报'].map((label, i) => <li key={label} className={i === (preview ? 1 : 0) ? 'current' : ''}><span>{i + 1}</span>{label}</li>)}</ol>
         <section className="report-materials" aria-label="报告资料">
@@ -632,18 +705,21 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
           </div>
           <div className="report-material-row">
             <span className="report-material-label">可飞采样</span>
-            <div className="report-material-value"><strong>{(preview?.withoutAirData ?? withoutAirData) ? '暂无可飞数据 · 报告省略可飞监测章节' : preview ? `已读取 ${preview.air.points.length} 个采样点` : selected.missionId ? '读取本次任务采样' : '按飞行时间查找可飞历史采样'}</strong><small>{(preview?.withoutAirData ?? withoutAirData) ? '司空照片仍按模板收录' : '表4分别列出五项指标在实际执飞时段的峰值及同一时刻的读数'}</small>
+            <div className="report-material-value"><strong>{(preview?.withoutAirData ?? withoutAirData) ? '暂无可飞数据 · 报告省略可飞监测章节' : preview ? `已读取 ${preview.pointCount} 个采样点` : selected.missionId ? '读取本次任务采样' : '按飞行时间查找可飞历史采样'}</strong><small>{(preview?.withoutAirData ?? withoutAirData) ? '司空照片仍按模板收录' : '表4分别列出五项指标在实际执飞时段的峰值及同一时刻的读数'}</small>
               {!preview && <label className="checkbox-label"><input type="checkbox" checked={withoutAirData} disabled={busy} onChange={e => { setWithoutAirData(e.currentTarget.checked); setMessage(''); setError(''); }} />省略可飞监测章节</label>}
             </div>
           </div>
         </section>
-        {message && <p role="status" className="notice">{message}</p>}{error && <p role="alert" className="notice warning">{error}</p>}
+        {busy ? <ReportProgress message={message} /> : message && <p role="status" className="notice">{message}</p>}
+        {error && <p role="alert" className="notice warning">{error}</p>}
         {!selectedDji && !preview && <p className="notice warning">未找到当前项目的司空页面，请点击“打开媒体库”。已有司空计划页也可用于读取资料。</p>}
         {!withoutAirData && !selectedAir && !preview && <div className="notice warning">未找到可飞任务页面。<button className="text-button" disabled={busy} onClick={openAir}>打开可飞历史任务 ↗</button></div>}
         {!(withoutAirData ? mediaReady : ready) && !preview && <div className="notice warning">{withoutAirData ? '请登录司空媒体库，登录后会自动验证连接。' : '网站状态发生变化，请先恢复连接。'}<button className="text-button" disabled={busy} onClick={() => { closeBuilder(); onPrepare(); }}>重新检查环境</button></div>}
-        {preview && <>{!preview.withoutAirData && preview.air.points.some(p => p.time >= preview.mission.startTime && p.time <= preview.mission.endTime && p.pm25 != null) && preview.air.points.filter(p => p.time >= preview.mission.startTime && p.time <= preview.mission.endTime).every(p => p.pm25 == null || p.pm25 === 0) && <p className="notice warning">PM2.5 有效读数全部为 0，请核查传感器。此提示也会保留在报告记录中。</p>}<details className="flight-preview"><summary>查看照片与来源</summary><p>{preview.media.folder}</p>{preview.photos.map(p => <figure key={p.name}><img src={p.presentation?.dataUrl ?? p.dataUrl} alt={p.name} /><figcaption>{p.name}</figcaption></figure>)}</details></>}
+        {preview && <>{preview.pm25AllZero && <p className="notice warning">PM2.5 有效读数全部为 0，请核查传感器。此提示也会保留在报告记录中。</p>}<FlightPhotos key={preview.id} preview={preview} /></>}
       </div>
-      <div className="report-dialog-footer">{preview ? <><button className="secondary-button" disabled={busy} onClick={() => { setPreview(null); setMessage(''); setError(''); }}>重新匹配资料</button><button className="primary-button" disabled={busy} onClick={save}>{busy ? '正在保存…' : '生成并保存 Word 快报'}</button></> : <button className="primary-button" disabled={!selectedDji || busy || (withoutAirData ? !mediaReady : !selectedAir || !ready)} onClick={collect}>{busy ? '正在匹配并读取资料…' : '自动匹配并读取资料'}</button>}</div>
+      <div className="report-dialog-footer">
+        {busy && !preview && <button className="secondary-button" onClick={cancelRead}>取消读取</button>}
+        {preview ? <><button className="secondary-button" disabled={busy} onClick={() => { discardPreview(preview.id); setPreview(null); setMessage(''); setError(''); }}>重新匹配资料</button><button className="primary-button" disabled={busy} onClick={save}>{busy ? '正在保存…' : '生成并保存 Word 快报'}</button></> : <button className="primary-button" disabled={!selectedDji || busy || (withoutAirData ? !mediaReady : !selectedAir || !ready)} onClick={collect}>{busy ? '正在匹配并读取资料…' : '自动匹配并读取资料'}</button>}</div>
     </dialog>}
   </div>;
 }

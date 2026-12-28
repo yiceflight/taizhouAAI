@@ -7,9 +7,14 @@ import { DJI_MEDIA_URL, DJI_PLAN_URL, isTodayPatrolTask, localFlightTimeDisplay,
 import { defaultSettings, type BrowserTab, type MonitorView } from '../src/lib/workspace';
 import { autoEmailDecision } from '../src/lib/reportEmail';
 import type { WeatherCheck } from '../src/lib/weather';
-const ipc = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: () => true }));
+const ipc = vi.hoisted(() => {
+  let nextId = 1;
+  return { invoke: vi.fn(), isTauri: () => true, Channel: class {
+    id = nextId++;
+    constructor(public onmessage: (message: string) => void) {}
+  } };
+});
 vi.mock('@tauri-apps/api/core', () => ipc);
-vi.mock('../src/lib/flightReport', async importOriginal => ({ ...await importOriginal<typeof import('../src/lib/flightReport')>(), flightCharts: (data: { withoutAirData?: boolean }) => data.withoutAirData ? ['', ''] : ['chart', 'route'] }));
 const first: Mission = { missionId: 11, missionName: '南侧巡飞', startTime: Date.now() - 7200000, endTime: Date.now() - 3600000, geoLocation: '泰州' };
 const second: Mission = { ...first, missionId: 12, missionName: '北侧巡飞' };
 const completedWithoutAir: LocalFlightEvent = { id: 'bd1b9a5d-8792-445c-b7b0-02dc1d6c49bd', name: '无采样巡飞', observedAt: '2026-09-22 07:00:00', status: 'completed' };
@@ -37,22 +42,30 @@ beforeEach(() => {
     if (command === 'list_flight_reasons') return reasons;
     if (command === 'set_flight_reason') { if (args.reason) reasons[args.missionId] = args.reason; else delete reasons[args.missionId]; return; }
     if (command === 'list_flight_missions') return { missions, total: missions.length };
-    if (command === 'collect_flight_report') return { withoutAirData: args.request.withoutAirData, localEventId: args.request.localEventId, mission: args.request.mission, air: { points: args.request.withoutAirData ? [] : [{ pm25: 10 }, { pm25: 20 }] }, media: { folder: 'Immediate-Media' }, photos: [] };
+    if (command === 'collect_flight_report') return { id: args.progress?.id, withoutAirData: args.request.withoutAirData, localEventId: args.request.localEventId, mission: args.request.mission, pointCount: args.request.withoutAirData ? 0 : 2, folder: 'Immediate-Media', photos: [] };
     if (command === 'save_flight_report') return { ...saved(args.data.mission), firstSave: !args.regenerate, withoutAirData: args.data.withoutAirData, localEventId: args.data.localEventId };
   });
 });
 afterEach(async () => { await act(async () => root.unmount()); vi.unstubAllGlobals(); });
 describe('task-owned reports', () => {
-  it('previews the annotated presentation and preserves both images when saving', async () => {
+  it('only fetches the selected preview on demand and never echoes image bytes into save', async () => {
     await render(); await click('生成报告');
-    const photo = { name: 'thermal.jpeg', kind: '司空原始照片', dataUrl: 'data:image/jpeg;base64,original',
-      presentation: { method: 'dji-viewer-capture-v1', width: 1280, height: 1024, annotationCount: 2,
-        labels: ['最高温度: 76.7℃', '最低温度: -2.5℃'], capturedAt: Date.now(), dataUrl: 'data:image/png;base64,annotated' } };
-    ipc.invoke.mockResolvedValueOnce({ mission: second, air: { points: [] }, media: { folder: 'Immediate-Media' }, photos: [photo] });
+    const preview = { id: 32, mission: second, pointCount: 10, folder: 'Immediate-Media', photos: ['thermal.jpeg', 'visible.jpeg'] };
+    ipc.invoke.mockResolvedValueOnce(preview);
     await click('自动匹配并读取资料');
-    expect(document.querySelector('.flight-preview img')?.getAttribute('src')).toBe(photo.presentation.dataUrl);
+    expect(document.querySelector('.flight-preview img')).toBeNull();
+    expect(ipc.invoke).not.toHaveBeenCalledWith('flight_report_preview_photo', expect.anything());
+    ipc.invoke.mockResolvedValueOnce('data:image/jpeg;base64,annotated');
+    const details = document.querySelector('details.flight-preview') as HTMLDetailsElement;
+    await act(async () => { details.open = true; details.dispatchEvent(new window.Event('toggle')); });
+    expect(ipc.invoke).toHaveBeenCalledWith('flight_report_preview_photo', { id: 32, index: 0 });
+    expect(document.querySelector('.flight-preview img')?.getAttribute('src')).toBe('data:image/jpeg;base64,annotated');
+    ipc.invoke.mockResolvedValueOnce('data:image/jpeg;base64,visible');
+    await click('下一张');
+    expect(ipc.invoke).toHaveBeenCalledWith('flight_report_preview_photo', { id: 32, index: 1 });
+    expect(document.querySelectorAll('.flight-preview img')).toHaveLength(1);
     await click('生成并保存 Word 快报');
-    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ data: expect.objectContaining({ photos: [photo] }) }));
+    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', { data: preview, regenerate: false });
   });
   it('keeps a completed FlightHub receipt visible without inventing flight times from request or check times', async () => {
     missions = []; reports = [];
@@ -301,7 +314,7 @@ describe('task-owned reports', () => {
     await click('自动匹配并读取资料');
     expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', expect.objectContaining({ request: expect.objectContaining({ withoutAirData: true, localEventId: completedWithoutAir.id, mission }) }));
     await click('生成并保存 Word 快报');
-    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ regenerate: true, charts: ['', ''] }));
+    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ regenerate: true, data: expect.objectContaining({ withoutAirData: true }) }));
     expect(document.querySelectorAll('tbody tr')).toHaveLength(1);
   });
   it('retries historical association when regenerating a photo-only report', async () => {
@@ -321,7 +334,7 @@ describe('task-owned reports', () => {
     expect(request.withoutAirData).toBeUndefined();
     expect(request.mission).toEqual({ ...historical, missionId: 88 });
     await click('生成并保存 Word 快报');
-    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ regenerate: true, charts: ['chart', 'route'] }));
+    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ regenerate: true, data: expect.objectContaining({ pointCount: 2 }) }));
   });
   it('rechecks history when retrying after a completed lookup found no sampling', async () => {
     missions = []; reports = [{ ...saved({ ...first, missionId: 0 }), withoutAirData: true }];
@@ -350,7 +363,7 @@ describe('task-owned reports', () => {
     expect(document.querySelector('dialog [role="alert"]')?.textContent).toContain('历史查询网络中断');
     expect(ipc.invoke.mock.calls.some(([command]) => command === 'collect_flight_report')).toBe(false);
   });
-  it('explicitly skips unavailable Airins data for an existing mission and saves blank charts', async () => {
+  it('explicitly skips unavailable Airins data for an existing mission and saves without sampling data', async () => {
     await render(); await click('生成报告');
     ipc.invoke.mockRejectedValueOnce(new Error('可飞未返回任务数据'));
     await click('自动匹配并读取资料');
@@ -359,11 +372,11 @@ describe('task-owned reports', () => {
     await act(async () => { checkbox.checked = true; checkbox.dispatchEvent(new window.Event('click', { bubbles: true })); });
     expect(document.querySelector('dialog')?.textContent).toContain('暂无可飞数据');
     await click('自动匹配并读取资料');
-    expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', { request: { djiSession: 'fixture', djiTabId: 2, mediaKey: `mission-${second.startTime}-${second.endTime}`, withoutAirData: true, localEventId: null, mission: second } });
+    expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', { progress: expect.any(ipc.Channel), request: { djiSession: 'fixture', djiTabId: 2, mediaKey: `mission-${second.startTime}-${second.endTime}`, withoutAirData: true, localEventId: null, mission: second } });
     expect(document.querySelector('dialog')?.textContent).toContain('报告省略可飞监测章节');
     expect(document.querySelector('dialog')?.textContent).not.toContain('全部为 0');
     await click('生成并保存 Word 快报');
-    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ charts: ['', ''], data: expect.objectContaining({ withoutAirData: true }) }));
+    expect(ipc.invoke).toHaveBeenCalledWith('save_flight_report', expect.objectContaining({ data: expect.objectContaining({ withoutAirData: true }) }));
   });
   it('generates without an Airins tab or monitoring readiness using explicit Beijing flight times', async () => {
     reports = [];
@@ -386,7 +399,7 @@ describe('task-owned reports', () => {
     expect(document.querySelectorAll('dialog input[type="datetime-local"]')).toHaveLength(0);
     expect(document.querySelector('.report-material-value')?.textContent).toContain('07:00:05');
     await click('自动匹配并读取资料');
-    expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', { request: { djiSession: 'fixture', djiTabId: 2, mediaKey: `mission-${Date.parse('2026-09-22T07:00:05+08:00')}-${Date.parse('2026-09-22T07:20:05+08:00')}`, withoutAirData: true, localEventId: completedWithoutAir.id, mission: { missionId: 0, missionName: '无采样巡飞', startTime: Date.parse('2026-09-22T07:00:05+08:00'), endTime: Date.parse('2026-09-22T07:20:05+08:00'), geoLocation: '' } } });
+    expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', { progress: expect.any(ipc.Channel), request: { djiSession: 'fixture', djiTabId: 2, mediaKey: `mission-${Date.parse('2026-09-22T07:00:05+08:00')}-${Date.parse('2026-09-22T07:20:05+08:00')}`, withoutAirData: true, localEventId: completedWithoutAir.id, mission: { missionId: 0, missionName: '无采样巡飞', startTime: Date.parse('2026-09-22T07:00:05+08:00'), endTime: Date.parse('2026-09-22T07:20:05+08:00'), geoLocation: '' } } });
     await click('生成并保存 Word 快报');
     expect(button('打开 Word')).toBeDefined();
     expect(document.querySelector('tbody')?.textContent).not.toContain('任务编号 0');
@@ -416,18 +429,38 @@ describe('task-owned reports', () => {
     expect(document.querySelector('dialog')).toBeNull();
     expect(ipc.invoke).not.toHaveBeenCalledWith('save_flight_report', expect.anything());
   });
-  it('automatically uses a media session even with multiple open folders and blocks dismissal while collecting', async () => {
+  it('shows photo progress, cancels a stalled read and ignores stale replies after retry', async () => {
     await render(true, [...tabs, { ...tabs[1], id: 3 }]); await click('生成报告');
     let finish!: (value: unknown) => void;
     ipc.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     await click('自动匹配并读取资料');
     expect(ipc.invoke).toHaveBeenLastCalledWith('collect_flight_report', expect.objectContaining({ request: expect.objectContaining({ djiTabId: 2 }) }));
-    expect(button('关闭').disabled).toBe(true);
-    await act(async () => document.querySelector('dialog')!.dispatchEvent(new window.Event('cancel', { cancelable: true, bubbles: true })));
-    expect(document.querySelector('dialog[open]')).not.toBeNull();
-    await act(async () => finish({ mission: second, air: { points: [] }, media: { folder: '' }, photos: [] }));
-    await click('关闭');
+    const { progress } = ipc.invoke.mock.calls.at(-1)![1];
+    await act(async () => progress.onmessage('正在读取司空照片，第 2 张，共 10 张…'));
+    expect(document.querySelector('dialog')?.textContent).toContain('第 2 张，共 10 张');
+    expect(button('关闭').disabled).toBe(false);
+    await click('取消读取');
+    expect(ipc.invoke).toHaveBeenCalledWith('discard_flight_report_preview', { id: progress.id });
+    expect(button('自动匹配并读取资料').disabled).toBe(false);
+    await click('自动匹配并读取资料');
+    await act(async () => {
+      progress.onmessage('stale');
+      finish({ id: progress.id, mission: first, pointCount: 999, photos: [] });
+    });
+    expect(document.querySelector('dialog')?.textContent).not.toMatch(/stale|999 个采样点/);
+    expect(document.querySelector('dialog')?.textContent).toContain('2 个采样点');
+    expect(ipc.invoke).not.toHaveBeenCalledWith('save_flight_report', expect.anything());
+  });
+  it.each(['关闭', 'Esc'])('allows %s during collection and discards the native request', async action => {
+    await render(); await click('生成报告');
+    ipc.invoke.mockImplementationOnce(() => new Promise(() => {}));
+    await click('自动匹配并读取资料');
+    const { progress } = ipc.invoke.mock.calls.at(-1)![1];
+    if (action === '关闭') await click(action);
+    else await act(async () => { document.querySelector('dialog')!.dispatchEvent(new window.Event('cancel', { cancelable: true, bubbles: true })); });
     expect(document.querySelector('dialog')).toBeNull();
+    expect(ipc.invoke).toHaveBeenCalledWith('discard_flight_report_preview', { id: progress.id });
+    expect(button('生成报告').disabled).toBe(false);
   });
   it('shows platform origin without backfilling historical weather', async () => {
     await render();
@@ -630,7 +663,7 @@ describe('DJI scheduled flight automation', () => {
     expect(document.querySelector('tbody')?.textContent).toContain('等待任务结束');
     expect(ipc.invoke.mock.calls.some(([cmd]) => cmd === 'collect_flight_report')).toBe(false);
     await act(async () => vi.advanceTimersByTimeAsync(600_000));
-    expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', { request: expect.objectContaining({ mission: { ...task.mission, missionId: 99 } }) });
+    expect(ipc.invoke).toHaveBeenCalledWith('collect_flight_report', { progress: expect.any(ipc.Channel), request: expect.objectContaining({ mission: { ...task.mission, missionId: 99 } }) });
   });
   it('does not automatically collect indistinguishable DJI executions under the same report key', async () => {
     useStableTestClock(); reports = []; missions = [];

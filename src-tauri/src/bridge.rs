@@ -626,6 +626,24 @@ struct Completion {
     id: String,
     data: Option<Value>,
     error: Option<String>,
+    #[serde(rename = "photoSteps", default)]
+    photo_steps: Value,
+}
+
+// Never copy arbitrary renderer metadata (image data, URLs or page text) into logs.
+fn photo_timings(steps: &Value) -> Vec<Value> {
+    steps.as_array().into_iter().flatten().take(40).filter_map(|step| {
+        let stage = step["stage"].as_str()?;
+        let status = step["status"].as_str()?;
+        let attempt = step["attempt"].as_u64()?;
+        let ms = step["ms"].as_u64()?;
+        if !matches!(stage, "read" | "inspect" | "prepare" | "screenshot" | "recalibrate"
+            | "normalize" | "capture-inspect" | "restore" | "transfer")
+            || !matches!(status, "ok" | "timeout" | "error") || !(1..=3).contains(&attempt) {
+            return None;
+        }
+        Some(json!({"stage": stage, "status": status, "attempt": attempt, "ms": ms}))
+    }).collect()
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -700,7 +718,7 @@ async fn complete(
     if !authorized(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let (pending, next_step) = {
+    let (pending, next_step, logger) = {
         let mut inner = bridge.0.lock().unwrap();
         if !inner.pending.get(&input.id).is_some_and(|p| p.session == input.session && p.sent) {
             return Err(StatusCode::NOT_FOUND);
@@ -710,8 +728,14 @@ async fn complete(
             && inner.active_media.as_ref().is_some_and(|(session, key)| {
                 session == &pending.session && pending.job["mediaKey"] == *key
             });
-        (pending, wait.then(|| inner.media_step.subscribe()))
+        (pending, wait.then(|| inner.media_step.subscribe()), inner.logger.clone())
     };
+    if pending.job["type"] == "flight-dji-image" {
+        if let Some(log) = logger {
+            log.record("info", "report", "photo.capture", "司空照片采集分步耗时",
+                json!({"requestId":input.id,"name":pending.job["name"],"steps":photo_timings(&input.photo_steps)}));
+        }
+    }
     let result = match (input.data, input.error) {
         (_, Some(error)) => Err(error.chars().take(500).collect()),
         (Some(data), None) if pending.job["type"] == "flight-dji-image" => assemble_photo(data, pending.image_base64),
@@ -1079,6 +1103,9 @@ impl Bridge {
     async fn request_inner(&self, session: String, tab_id: i64, job: Value, id: String, queue_timeout: Duration) -> Result<Value, String> {
         let timeout = if health_job(&job) {
             120
+        } else if job["type"] == "flight-dji-image" {
+            // One photo, including bounded same-viewer retries and original transfer.
+            180
         } else if job["type"] == "dji-tasks" {
             65 // Reload, wait for the plan table, then read the bounded task batch.
         } else if job["type"] == "dji-prepare" {
@@ -1277,6 +1304,18 @@ pub fn get_bridge_status(bridge: tauri::State<'_, Bridge>) -> BridgeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_diagnostics_only_keep_known_phases_times_and_outcomes() {
+        let step = json!({"stage":"screenshot", "status":"timeout", "attempt":1, "ms":35004});
+        let mut extra = step.clone();
+        extra["url"] = json!("private");
+        extra["dataUrl"] = json!("original");
+        let unknown = json!({"stage":"not a stage", "status":"timeout", "attempt":1, "ms":0});
+        assert_eq!(photo_timings(&json!([null, extra, unknown])), vec![step.clone()]);
+        assert_eq!(photo_timings(&Value::Array(vec![step; 200])).len(), 40);
+        assert!(photo_timings(&Value::Null).is_empty());
+    }
 
     fn queue_fixture(inner: &mut Inner, session: &str, id: &str, job: Value) -> oneshot::Receiver<Result<Value, String>> {
         let (result, receipt) = oneshot::channel();
@@ -1526,6 +1565,7 @@ mod tests {
                 receipt
             };
             let mut response = Box::pin(complete(State(bridge.clone()), headers, Json(Completion {
+                photo_steps: Value::Null,
                 session: session.clone(), id: "list".into(), data: Some(json!({"files":["one"]})), error: None,
             })));
             assert!(tokio::time::timeout(Duration::from_millis(5), &mut response).await.is_err());
@@ -1659,6 +1699,7 @@ mod tests {
             assert!(assemble_map(metadata.clone(), "iVBO".into()).is_err());
             assert!(assemble_map(metadata.clone(), "iVBORw=A".into()).is_err());
             assert!(complete(State(bridge.clone()), headers.clone(), Json(Completion {
+                photo_steps: Value::Null,
                 id: "map".into(), session: "s".into(), error: None, data: Some(metadata),
             })).await.is_ok());
             let result = rx.await.unwrap().unwrap();
@@ -2191,6 +2232,7 @@ mod tests {
             for job in jobs {
                 let failed = job["tabId"] == 1;
                 let _ = complete(State(bridge.clone()), headers.clone(), Json(Completion {
+                    photo_steps: Value::Null,
                     session: session.clone(), id: job["id"].as_str().unwrap().into(),
                     data: (!failed).then(|| json!({"state":"ready"})),
                     error: failed.then(|| "fixture timeout".into()),
@@ -2261,6 +2303,7 @@ mod tests {
                     State(bridge.clone()),
                     headers.clone(),
                     Json(Completion {
+                        photo_steps: Value::Null,
                         session: session.clone(),
                         id: id.clone(),
                         data: Some(json!({})),
@@ -2306,6 +2349,7 @@ mod tests {
                     State(bridge.clone()),
                     headers.clone(),
                     Json(Completion {
+                        photo_steps: Value::Null,
                         session: Uuid::new_v4().to_string(),
                         id: id.clone(),
                         data: Some(json!({})),
@@ -2320,6 +2364,7 @@ mod tests {
                 State(bridge.clone()),
                 headers,
                 Json(Completion {
+                    photo_steps: Value::Null,
                     session,
                     id,
                     data: Some(json!({"text":"real result"})),

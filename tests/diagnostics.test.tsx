@@ -1,7 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 const ipc = vi.hoisted(() => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('@tauri-apps/api/core', () => ipc);
-import { installFrontendDiagnostics, recordFrontendError } from '../src/lib/diagnostics';
+import { installFrontendDiagnostics, recordFrontendError, reportFailureDetail } from '../src/lib/diagnostics';
+it('distinguishes a timed-out screenshot from failed viewer restoration', () => {
+  const detail = '司空标注合成超时（截取标注画面，第3次）：DJI_20261228091651_0023_T.jpeg';
+  const task = {key: 'flight'};
+  expect(reportFailureDetail(task, new Error(detail))).toMatchObject({reason:'dji_photo_capture_timeout', detail});
+  expect(reportFailureDetail(task, '司空预览恢复未确认，已停止截图：' + detail).reason).toBe('dji_photo_restore_failed');
+});
 afterEach(() => { vi.unstubAllGlobals(); ipc.invoke.mockClear(); });
 it('retains original stack, location, rejection context and removes handlers on cleanup', () => {
   const window = new EventTarget();

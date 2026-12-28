@@ -105,8 +105,7 @@ export async function djiPhotoPresentation(job) {
   };
   if (!geometry || geometry.width > job.width * 3 || geometry.height > job.height * 3
       || geometry.width * geometry.height > 100000000) throw new Error('照片标注范围异常，无法完整合成');
-  // CDP's output pixel ratio can differ from window.devicePixelRatio. Measure
-  // it from an initial capture rather than assuming Retina/browser zoom rules.
+  // Keep CSS bounds independent of the output pixel ratio.
   const clip = {x: rect.x + scrollX - geometry.imageRect.x / density,
     y: rect.y + scrollY - geometry.imageRect.y / density,
     width: geometry.width / density, height: geometry.height / density, scale: 1};
@@ -161,6 +160,8 @@ export async function djiPhotoPresentation(job) {
     return {unstable: true, identity, reason: job.signature.startsWith(identity + structure) ? '位置或样式' : '图层结构'};
   }
   if (job.phase === 'prepare') {
+    // A delayed digest may complete after the worker has already restored the page.
+    if (Date.now() >= job.phaseDeadline) throw new Error('标注准备已过期');
     if (!/^[a-f0-9-]{36}$/.test(job.captureId)) throw new Error('照片合成任务编号无效');
     const saveStyle = el => {
       if (!el.hasAttribute(marker)) el.setAttribute(marker, JSON.stringify({id: job.captureId, style: el.getAttribute('style')}));
@@ -201,46 +202,84 @@ export async function djiPhotoPresentation(job) {
     const captured = await djiPhotoPresentation({...job, phase: 'capture-inspect', identity, points: job.points ?? points, signature: null, captureGeometry: geometry});
     return {...captured, sourceSignature: signature};
   }
-  return {method: 'dji-viewer-capture-v2', ...geometry, annotationCount, labels, clip, points, identity, signature};
+  return {method: 'dji-viewer-capture-v2', ...geometry, annotationCount, labels, clip, points, identity, signature,
+    pixelRatio: globalThis.devicePixelRatio || 1};
 }
 
-// Worker-side capture stays on the attached, report-owned tab. The source
-// JPEG remains untouched; the PNG is a separate presentation of the same photo.
-export async function captureDjiPresentation(api, tabId, job, plan, inspect, uuid = () => crypto.randomUUID(), timeoutMs = 15000, normalize = normalizeDjiCapture) {
+// The renderer reports a scale hint, but only the PNG dimensions are authoritative.
+// A timeout rejects the wait, not the CDP command. Never reuse a late result.
+const captureStages = {
+  inspect: ['重新测量', 12000], prepare: ['准备标注图层', 15000],
+  screenshot: ['截取标注画面', 35000], recalibrate: ['按实测比例重拍', 35000],
+  normalize: ['校正像素尺寸', 15000], 'capture-inspect': ['复核标注', 15000],
+  restore: ['恢复预览', 6000],
+};
+class CaptureTimeout extends Error {}
+// A Chrome window's actual screenshot ratio may differ from its reported DPR.
+// Keep only the last verified ratio per debugger, never any image or URL.
+const lastScale = new WeakMap();
+
+export async function captureDjiPresentation(api, tabId, job, plan, inspect, uuid = () => crypto.randomUUID(), timeoutMs = Infinity, normalize = normalizeDjiCapture) {
+  // Reserve time for restoring the tab, sending the original and returning the receipt.
+  const deadline = Number.isFinite(job.expiresAt) ? job.expiresAt - 18000 : Date.now() + 120000;
   return withReadFocus(api, tabId, async () => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const result = await captureAttempt(api, tabId, job, plan, inspect, uuid, timeoutMs, normalize, attempt > 0);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const run = async (stage, operation) => {
+        const [title, limit] = captureStages[stage];
+        const start = Date.now();
+        const budget = Math.min(timeoutMs, limit, stage === 'restore' ? Infinity : deadline - start);
+        const step = {stage, attempt, ms: 0, status: 'ok'};
+        job.trace?.push(step);
+        let timer;
+        try {
+          const expired = () => new CaptureTimeout('司空标注合成超时（' + title + '，第' + attempt + '次）：' + job.name);
+          if (budget <= 0) throw expired();
+          return await Promise.race([operation(start + budget), new Promise((_, reject) => {
+            timer = setTimeout(() => reject(expired()), budget);
+          })]);
+        } catch (error) {
+          step.status = error instanceof CaptureTimeout ? 'timeout' : 'error';
+          throw error;
+        } finally {
+          clearTimeout(timer);
+          step.ms = Math.max(0, Date.now() - start);
+        }
+      };
+      let result;
+      try {
+        result = await captureAttempt(api, tabId, job, plan, inspect, uuid(), run, normalize, attempt > 1);
+      } catch (error) {
+        if (!(error instanceof CaptureTimeout) || attempt === 3 || deadline - Date.now() < 15000) throw error;
+        continue;
+      }
       if (!result.unstable) return result;
       if (!plan.identity || result.identity !== plan.identity) throw new Error('司空照片来源或标注内容发生变化，请重新核对照片');
-      if (attempt === 2 || job.expiresAt - Date.now() < 15000) {
+      if (attempt === 3 || deadline - Date.now() < 15000) {
         throw new Error('司空照片标注' + result.reason + '持续变化，已停止合成。请保持预览不动后重试：' + job.name);
       }
     }
   });
 }
 
-async function captureAttempt(api, tabId, job, plan, inspect, uuid, timeoutMs, normalize, retry) {
-  const target = {tabId}, captureId = uuid();
-  const command = async (method, params, timeout = timeoutMs) => {
-    let timer;
-    try {
-      return await Promise.race([api.sendCommand(target, method, params), new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('司空标注合成超时，未保存缺少标注的图片')), timeout);
-      })]);
-    } finally { clearTimeout(timer); }
-  };
-  const evaluate = async (phase, extra = {}) => {
-    const response = await command('Runtime.evaluate', {
-      expression: `(${inspect.toString()})(${JSON.stringify({...job, ...plan,
-        width: plan.imageRect?.width ?? plan.width, height: plan.imageRect?.height ?? plan.height, phase, captureId, ...extra})})`,
+async function captureAttempt(api, tabId, job, plan, inspect, captureId, run, normalize, retry) {
+  const target = {tabId};
+  const evaluate = (phase, extra = {}) => run(phase, async phaseDeadline => {
+    const params = phase === 'restore' ? {phase, captureId} : {
+      name: job.name, identity: plan.identity, signature: plan.signature, points: plan.points,
+      width: plan.imageRect?.width ?? plan.width, height: plan.imageRect?.height ?? plan.height,
+      phase, phaseDeadline, captureId, ...extra,
+    };
+    const response = await api.sendCommand(target, 'Runtime.evaluate', {
+      expression: '(' + inspect.toString() + ')(' + JSON.stringify(params) + ')',
       awaitPromise: true, returnByValue: true,
-    }, phase === 'restore' ? Math.min(timeoutMs, 2000) : timeoutMs);
+    });
     if (response.exceptionDetails) {
       const message = response.exceptionDetails.exception?.description || '司空标注画面校验失败';
       throw new Error(message.split('\n')[0].replace(/^Error:\s*/, '') + '（' + job.name + '）');
     }
     return response.result?.value;
-  };
+  });
+  let needsRestore = false;
   try {
     if (retry) {
       // Re-measure only the current viewer after restoring the previous try.
@@ -256,7 +295,8 @@ async function captureAttempt(api, tabId, job, plan, inspect, uuid, timeoutMs, n
     }
     const metadata = {method: plan.method, width: plan.width, height: plan.height,
       imageRect: plan.imageRect, annotationCount: plan.annotationCount, labels: plan.labels, capturedAt: Date.now(), dataUrl: null};
-    const prepared = await evaluate(plan.annotationCount ? 'prepare' : 'inspect');
+    needsRestore = plan.annotationCount > 0;
+    const prepared = await evaluate(needsRestore ? 'prepare' : 'inspect');
     if (prepared?.unstable) return prepared;
     if (!prepared || (plan.annotationCount ? prepared.sourceSignature : prepared.signature) !== plan.signature
         || prepared.width !== plan.width || prepared.height !== plan.height) throw new Error('司空标注画面校验失败');
@@ -271,23 +311,31 @@ async function captureAttempt(api, tabId, job, plan, inspect, uuid, timeoutMs, n
         if (!width || !height || width * height > 100000000) throw new Error('标注合成图尺寸无效');
         return {data, width, height};
       };
-      const take = async scale => dimensions((await command('Page.captureScreenshot', {
-        format: 'png', fromSurface: true, captureBeyondViewport: true, clip: {...prepared.clip, scale},
-      })).data);
-      let result = await take(1);
+      const take = (stage, scale) => run(stage, async () => dimensions((await api.sendCommand(target, 'Page.captureScreenshot', {
+        format: 'png', fromSurface: true, captureBeyondViewport: retry, clip: {...prepared.clip, scale},
+        optimizeForSpeed: plan.width * plan.height < 8000000,
+      })).data));
+      const previous = lastScale.get(api);
+      let ratio = previous?.tabId === tabId && previous.dpr === prepared.pixelRatio && !retry
+        ? previous.ratio : prepared.pixelRatio;
+      const density = plan.width / prepared.clip.width;
+      let result = await take('screenshot', density / ratio);
       // A uniform scale mismatch is a browser pixel-ratio difference. A
       // different aspect ratio indicates clipping and must still fail closed.
       if (Math.abs(result.width - result.height * prepared.clip.width / prepared.clip.height) > 2) {
         throw new Error('标注合成图比例与照片区域不符，未保存裁切图');
       }
-      if (result.width !== plan.width || result.height !== plan.height) result = await take(plan.width / result.width);
+      if (Math.abs(result.width - plan.width) > 2 || Math.abs(result.height - plan.height) > 2) {
+        ratio = result.width * ratio / plan.width;
+        result = await take('recalibrate', density / ratio);
+      }
       if (result.width !== plan.width || result.height !== plan.height) {
         // Fractional CSS bounds are rounded by Chrome before/after scaling.
         // Normalize only this tiny rounding error, never enlarge a thumbnail.
         if (Math.abs(result.width - plan.width) > 2 || Math.abs(result.height - plan.height) > 2) {
           throw new Error(`标注合成图尺寸与原图不符（${result.width}×${result.height} / ${plan.width}×${plan.height}），未保存裁切或缩略图`);
         }
-        result = dimensions(await normalize(result.data, plan.width, plan.height));
+        result = await run('normalize', async () => dimensions(await normalize(result.data, plan.width, plan.height)));
         if (result.width !== plan.width || result.height !== plan.height) throw new Error('标注合成图像素尺寸校正失败');
       }
       if (result.data.length > 48000000) throw new Error('标注合成图超过 36 MB，未退回无标注原图');
@@ -295,11 +343,21 @@ async function captureAttempt(api, tabId, job, plan, inspect, uuid, timeoutMs, n
         captureGeometry: {width: prepared.width, height: prepared.height, imageRect: prepared.imageRect}});
       if (verified?.unstable) return verified;
       if (!verified || verified.signature !== prepared.signature) throw new Error('司空标注画面在合成时发生变化');
+      lastScale.set(api, {tabId, dpr: prepared.pixelRatio, ratio});
       metadata.dataUrl = `data:image/png;base64,${result.data}`;
     }
     return metadata;
   } finally {
-    await evaluate('restore');
+    if (needsRestore) {
+      // Restoration is idempotent and scoped to this attempt. Never start a new
+      // capture on top of an unconfirmed set of temporary styles.
+      try { await evaluate('restore'); }
+      catch (error) {
+        if (!(error instanceof CaptureTimeout)) throw error;
+        try { await evaluate('restore'); }
+        catch (second) { throw new Error('司空预览恢复未确认，已停止截图：' + second.message); }
+      }
+    }
   }
 }
 

@@ -175,6 +175,7 @@ async function captureOnce(tabId, job) {
       expression: (job?.type === "site-health" ? `Promise.race([(${checkSiteHealth.toString()})((${findJiangsuApi.toString()})), new Promise(resolve => setTimeout(() => resolve({url:location.href,state:"error",message:"验证超时，请检查网络后重试"}), 15000))])` : expression) || (job?.type === "jiangsu-hourly" ? `Promise.race([(${queryJiangsuHourly.toString()})(${JSON.stringify(job.startTime)}, ${JSON.stringify(job.endTime)}, (${findJiangsuApi.toString()})), new Promise((_, reject) => setTimeout(() => reject(new Error("江苏大气站查询超时")), 35000))])` : `(${pageSnapshot.toString()})()`), awaitPromise: true, returnByValue: !photoJob,
     }, job?.type === 'dji-weather' ? WEATHER_READ_TIMEOUT_MS : job?.type === 'site-health' ? 20000 : 80000);
     const data = photoJob ? await withReadFocus(chrome.debugger, targetTabId, async bounded => {
+      const start = Date.now();
       const response = await readPage();
       photoObjectId = response.result?.objectId;
       const photo = photoObjectId && !response.exceptionDetails
@@ -184,7 +185,9 @@ async function captureOnce(tabId, job) {
       if (!allowedUrl(photo.url) || (await readTarget()).url !== photo.url || new URL(photo.url).origin !== new URL(tab.url).origin) {
         throw new Error('照片合成前页面发生跳转，请重试');
       }
-      photo.presentation = await captureDjiPresentation(chrome.debugger, targetTabId, {name: job.name, expiresAt: job.expiresAt}, photo.capturePlan, djiPhotoPresentation);
+      job.photoSteps.push({stage: 'read', attempt: 1, ms: Date.now() - start, status: 'ok'});
+      photo.presentation = await captureDjiPresentation(chrome.debugger, targetTabId,
+        {name: job.name, expiresAt: job.expiresAt, trace: job.photoSteps}, photo.capturePlan, djiPhotoPresentation);
       delete photo.capturePlan;
       return photo;
     }) : evaluationValue(await readPage());
@@ -215,6 +218,7 @@ async function captureOnce(tabId, job) {
       }
       if (photoJob) {
         // Whole base64 triples let the client concatenate chunks without re-encoding.
+        const started = Date.now();
         const chunkSize = 3 * 1024 * 1024;
         for (let offset = 0; offset < data.byteLength; offset += chunkSize) {
           const chunk = await callPhoto(function (start, size) {
@@ -228,6 +232,7 @@ async function captureOnce(tabId, job) {
           await post('photo-chunk', {id: job.id, offset: offset / 3 * 4, chunk});
         }
         if ((await readTarget()).url !== data.url) throw new Error('照片合成期间页面发生跳转，请重试');
+        job.photoSteps.push({stage: 'transfer', attempt: 1, ms: Date.now() - started, status: 'ok'});
       }
       if (new TextEncoder().encode(JSON.stringify(data)).length > 66000000) throw new Error('巡飞资料超过单次传输限制');
       retainMedia = job.type === 'flight-dji-list' ? Array.isArray(data.files) && data.files.length > 0 : !job.closeAfter;
@@ -730,6 +735,7 @@ async function executeJob(job) {
   if (Number.isFinite(job.expiresAt) && Date.now() >= job.expiresAt) return null;
   if (!["open-business-site", "dji-tasks", "dji-routes", "dji-weather", "dji-submit", "dji-open-prepared", "dji-status", "site-health", "jiangsu-health", "airins-health-open", "dji-health-open", "capture", "jiangsu-hourly", "dji-prepare", "flight-missions", "flight-airins", "flight-dji-list", "flight-dji-image", "airins-realtime"].includes(job.type) || !Number.isInteger(job.tabId)) return null;
   let result;
+  if (job.type === 'flight-dji-image') job.photoSteps = [];
   const healthProgress = async stage => {
     try { await post('health-progress', {id:job.id,stage}, 1000); } catch { /* Diagnostics must not block validation. */ }
   };
@@ -741,7 +747,7 @@ async function executeJob(job) {
   } catch (error) {
     result = { error: (error.message || String(error)).split("\n")[0].slice(0, 300) };
   }
-  try { await post("complete", { id: job.id, ...result }); } catch { /* Never replay a job. */ }
+  try { await post("complete", { id: job.id, ...result, photoSteps: job.photoSteps }); } catch { /* Never replay a job. */ }
   return result;
 }
 async function heartbeat() {

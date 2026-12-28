@@ -205,3 +205,23 @@ test('after a draft is released the next heartbeat reports the actual successor'
   await run(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(beats, ['second', undefined]);
 });
+
+test('photo stage timings reach the completion receipt on both failure and success', async () => {
+  for (const fail of [false, true]) {
+    const step = {stage:'screenshot',attempt:1,ms:35000,status:fail?'timeout':'ok'};
+    const receipts = [];
+    const run = fixture(async (path, body) => {
+      if (path === 'heartbeat') return {jobs:[{id:'img',type:'flight-dji-image',tabId:2}]};
+      if (path === 'complete') receipts.push(body);
+      return {};
+    }, async (_, job) => {
+      job.photoSteps.push(step);
+      if (fail) throw new Error('司空标注合成超时');
+      return {name:'img'};
+    });
+    await run();
+    assert.equal(receipts.length,1);
+    assert.deepEqual(Array.from(receipts[0].photoSteps),[step]);
+    assert.equal(receipts[0].error,fail?'司空标注合成超时':undefined);
+  }
+});

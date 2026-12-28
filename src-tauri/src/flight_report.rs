@@ -312,26 +312,26 @@ fn source(url: &str, dji: bool) -> Result<(), String> {
     }
     Ok(())
 }
+fn media_folder_key(value: &str) -> Option<String> {
+    source(value, true).ok()?;
+    let url = tauri::Url::parse(value).ok()?;
+    let (_, query) = url.fragment()?.split_once('?')?;
+    let query_url = tauri::Url::parse(&format!("https://media.invalid/?{query}")).ok()?;
+    let mut params: Vec<_> = query_url
+        .query_pairs()
+        .filter(|(key, _)| key != "page")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    params.sort();
+    Some(format!(
+        "{}{}{:?}{params:?}",
+        url.origin().ascii_serialization(),
+        url.path(),
+        url.query()
+    ))
+}
 fn same_media_folder(a: &str, b: &str) -> bool {
-    let normalized = |value: &str| -> Option<String> {
-        source(value, true).ok()?;
-        let url = tauri::Url::parse(value).ok()?;
-        let (_, query) = url.fragment()?.split_once('?')?;
-        let query_url = tauri::Url::parse(&format!("https://media.invalid/?{query}")).ok()?;
-        let mut params: Vec<_> = query_url
-            .query_pairs()
-            .filter(|(key, _)| key != "page")
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        params.sort();
-        Some(format!(
-            "{}{}{:?}{params:?}",
-            url.origin().ascii_serialization(),
-            url.path(),
-            url.query()
-        ))
-    };
-    normalized(a).is_some_and(|a| normalized(b).is_some_and(|b| a == b))
+    media_folder_key(a).is_some_and(|key| media_folder_key(b).as_ref() == Some(&key))
 }
 fn photo_time(name: &str) -> Result<i64, String> {
     if !name.starts_with("DJI_") || name.len() > 200 || name.contains(['/', '\\']) {
@@ -1102,38 +1102,65 @@ pub async fn collect_flight_report(
         };
         if !req.without_air_data { source(&air.url, false)?; }
         report("正在核对本地照片与司空清单…");
-        let cached_photos = {
+        let media_key = media_key(req);
+        let resume = if media.files.is_empty() { None } else {
+            Some(cache::PhotoResume::new(&cache_root, &req.mission, &media_key, &media)?)
+        };
+        let (cached_photos, mut partial) = {
             let dir = cache_root.clone();
             let mission = req.mission.clone();
             let listing = media.clone();
+            let resume = resume.clone();
             let guard = crate::data_reset::access(&app)?;
             tauri::async_runtime::spawn_blocking(move || {
                 let _access = guard;
-                cache::photos(&dir, &mission, &listing, Utc::now().timestamp_millis())
+                let now = Utc::now().timestamp_millis();
+                cache::prune_partial(&dir);
+                let complete = cache::photos(&dir, &mission, &listing, now);
+                let partial = resume.filter(|_| complete.is_none()).map(|r| r.load(&listing, now)).unwrap_or_default();
+                (complete, partial)
             }).await.map_err(|e| e.to_string())?
         };
         let reuse_photos = cached_photos.is_some();
+        let resumed = partial.len();
+        if resumed > 0 {
+            crate::runtime_log::record(&app, "info", "report", "photo.resume", "已核对上次采集的照片",
+                json!({"mediaKey":media_key,"resumed":resumed,"total":media.files.len()}));
+        }
         // Dropping MediaCollection lets the next idle heartbeat release the page,
         // including cache hits, cancellation and failures between photos.
         let mut photos = cached_photos.unwrap_or_default();
-        let media_key = media_key(req);
+        let mut missing = media.files.len() - resumed;
         for (index, name) in media.files.iter().enumerate().filter(|_| !reuse_photos) {
             check_day()?;
-            report(&format!("正在读取司空照片，第 {} 张，共 {} 张…", index + 1, media.files.len()));
-            let t = photo_time(name)?;
-            if t < req.mission.start_time - 300000 || t > req.mission.end_time + 300000 {
-                return Err("照片不属于本次飞行，已停止采集。".into());
+            if let Some(photo) = partial.remove(name) {
+                photos.push(photo);
+                continue;
             }
+            missing -= 1;
+            let note = if resumed > 0 { format!("，已复用 {resumed} 张") } else { String::new() };
+            report(&format!("正在读取司空照片，第 {} 张，共 {} 张{note}…", index + 1, media.files.len()));
             let v = read(
                 req.dji_session.clone(),
                 req.dji_tab_id,
-                json!({"type":"flight-dji-image","name":name,"page":media.file_pages.get(name),"mediaKey":media_key,"closeAfter":index + 1 == media.files.len(),"rootFolderId":media.root_folder_id}),
+                json!({"type":"flight-dji-image","name":name,"page":media.file_pages.get(name),"mediaKey":media_key,"closeAfter":missing == 0,"rootFolderId":media.root_folder_id}),
             ).await?;
             if !same_media_folder(v["url"].as_str().unwrap_or_default(), &media.url) || v["folder"] != media.folder || v["name"] != *name {
                 return Err("采集期间司空页面发生变化，请重试。".into());
             }
             let photo: Photo = serde_json::from_value(v).map_err(|e| format!("图片格式错误：{e}"))?;
-            photo.validate_presentation(Utc::now().timestamp_millis(), true)?;
+            let guard = crate::data_reset::access(&app)?;
+            let checkpoint = resume.clone().ok_or("缺少司空照片清单")?;
+            let (photo, warning) = tauri::async_runtime::spawn_blocking(move || {
+                let _access = guard;
+                photo.validate_presentation(Utc::now().timestamp_millis(), true)?;
+                let warning = checkpoint.store(&photo).err();
+                Ok::<_, String>((photo, warning))
+            }).await.map_err(|e| e.to_string())??;
+            if let Some(error) = warning {
+                crate::runtime_log::record(&app, "warning", "report", "photo.checkpoint_failed", "单张照片缓存写入失败，本轮继续采集",
+                    json!({"name":name,"error":error}));
+            }
             photos.push(photo);
         }
         check_day()?;
@@ -1153,11 +1180,12 @@ pub async fn collect_flight_report(
             let _access = guard;
             let stats = validate(&data, Utc::now().timestamp_millis())?;
             if !reuse_photos { cache::store_photos(&cache_root, &data)?; }
+            if let Some(resume) = resume { resume.finish(); }
             Ok::<_, String>((data, stats))
         }).await.map_err(|e| e.to_string())??;
         crate::runtime_log::record(&app, "info", "report", "collect_flight_report.cache",
             "巡查报告本地资料复用完成",
-            json!({"airReused":reuse_air,"photosReused":reuse_photos,"photoCount":data.photos.len()}));
+            json!({"airReused":reuse_air,"photosReused":reuse_photos,"resumedPhotoCount":resumed,"photoCount":data.photos.len()}));
         builder.finish(id, data, stats.is_some_and(|s| s.max == 0.0))
     };
     let result = tokio::select! {

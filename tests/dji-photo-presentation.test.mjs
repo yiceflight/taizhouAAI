@@ -183,7 +183,7 @@ test('near the job deadline an unstable screenshot is discarded without a retry'
     c.f.setBox(c.f.document.querySelector('.text'),box(159,20,20,20));
     return png();
   }});
-  await assert.rejects(captureDjiPresentation(c.api,1,{...job,expiresAt:Date.now()+5000},c.plan,djiPhotoPresentation,uuid), /已停止合成/);
+  await assert.rejects(captureDjiPresentation(c.api,1,{...job,expiresAt:Date.now()+23000},c.plan,djiPhotoPresentation,uuid), /已停止合成/);
   assert.equal(c.clips.length,1);
   assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
 });
@@ -209,12 +209,18 @@ test('confirmed zero annotations retains raw photo and records successful inspec
   assert.equal(result.annotationCount,0);assert.equal(result.dataUrl,null);assert(!calls.includes('Page.captureScreenshot'));
 });
 
-test('calibrates Retina, browser zoom and fractional CSS rounding from actual screenshot dimensions', async () => {
-  for (const [width,height] of [[1000,800],[2000,1600],[640,512],[1279,1024]]) {
+test('targets original pixels in one shot and corrects unexpected browser zoom from the PNG', async () => {
+  for (const dpr of [1, 1.25, 2]) {
+    const c=await captureFixture({configure:f=>{f.context.devicePixelRatio=dpr;}});
+    assert.equal((await c.run()).dataUrl,'data:image/png;base64,'+png());
+    assert.equal(c.clips.length,1);
+    assert.equal(c.clips[0].scale,1280/1000/dpr);
+  }
+  for (const [width,height] of [[1000,800],[2000,1600],[640,512]]) {
     const c=await captureFixture({screenshot:[png(width,height),png()]});
     assert.equal((await c.run()).dataUrl,`data:image/png;base64,${png()}`);
-    assert.equal(c.clips[0].scale,1);
-    assert.equal(c.clips[1].scale,1280/width);
+    assert.equal(c.clips[0].scale,0.64);
+    assert.equal(c.clips[1].scale,0.64*1280/width);
     assert.equal(c.clips[0].x,c.clips[1].x);
     assert.equal(c.clips[0].width,c.clips[1].width);
   }
@@ -222,14 +228,17 @@ test('calibrates Retina, browser zoom and fractional CSS rounding from actual sc
 test('normalizes at most two pixels after calibration without accepting a clipped image', async () => {
   let normalized=0;
   const normalize=async(data,width,height)=>{normalized++;assert.equal(data,png(1280,1025));assert.deepEqual([width,height],[1280,1024]);return png();};
-  const c=await captureFixture({screenshot:[png(1279,1024),png(1280,1025)],normalize});
+  const c=await captureFixture({screenshot:[png(1000,800),png(1280,1025)],normalize});
   assert.equal((await c.run()).dataUrl,`data:image/png;base64,${png()}`);
   assert.equal(normalized,1);
+  const direct=await captureFixture({screenshot:png(1280,1025),normalize});
+  await direct.run();
+  assert.equal(direct.clips.length,1);
   for(const screenshot of [[png(1000,800),png(1280,1027)],[png(1000,700)]]) {
     const bad=await captureFixture({screenshot,normalize});
     await assert.rejects(bad.run(),/尺寸|比例/);
   }
-  assert.equal(normalized,1);
+  assert.equal(normalized,2);
 });
 test('canvas correction draws the entire capture and closes decoded bitmap even on failure', async () => {
   for(const fail of [false,true]) {
@@ -330,4 +339,76 @@ test('canvas accepts a 13 MB PNG but retains the 36 MB resource limit and closes
     else assert.equal(Buffer.from(await result,'base64').length,size);
     assert.equal(closed,true);
   }
+});
+
+test('a late screenshot cannot win a retry, which rechecks the same viewer after restoring it',async()=>{
+  const c=await captureFixture(), send=c.api.sendCommand, trace=[];
+  let delayed=true, shots=0;
+  c.api.sendCommand=async(t,m,p)=>{
+    if(m==='Page.captureScreenshot') {
+      shots++;
+      if(delayed){delayed=false;return new Promise(resolve=>setTimeout(()=>resolve({data:png()+'AAAA'}),160));}
+    }
+    return send(t,m,p);
+  };
+  const result=await captureDjiPresentation(c.api,1,{...job,trace},c.plan,djiPhotoPresentation,undefined,80);
+  assert.equal(result.dataUrl,'data:image/png;base64,'+png());
+  assert.equal(shots,2);
+  assert.deepEqual(trace.map(s=>s.stage),['prepare','screenshot','restore','inspect','inspect','inspect','inspect','prepare','screenshot','capture-inspect','restore']);
+  assert.equal(trace[1].status,'timeout');
+  assert(trace.every(s=>Number.isInteger(s.ms) && s.ms>=0));
+  assert.equal(trace.at(-1).attempt,2);
+  assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+});
+test('a temperature change after a timed-out screenshot fails before re-capture',async()=>{
+  const c=await captureFixture(), send=c.api.sendCommand;
+  let shots=0;
+  c.api.sendCommand=async(t,m,p)=>{
+    if(m==='Page.captureScreenshot') {
+      shots++;
+      c.f.document.querySelector('.text').textContent='最高温度: 101℃';
+      return new Promise(()=>{});
+    }
+    return send(t,m,p);
+  };
+  await assert.rejects(c.run(),/标注数量、文字或图形/);
+  assert.equal(shots,1);
+  assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+});
+test('missing restore response retries only cleanup and never accepts unconfirmed restoration',async()=>{
+  for(const permanent of [false,true]) {
+    const c=await captureFixture(), send=c.api.sendCommand;
+    let restores=0;
+    c.api.sendCommand=async(t,m,p)=>{
+      if(m==='Runtime.evaluate' && p.expression.includes('"phase":"restore"')){
+        restores++;
+        if(permanent || restores===1) return new Promise(()=>{});
+      }
+      return send(t,m,p);
+    };
+    if(permanent) await assert.rejects(c.run(),/恢复未确认.*恢复预览/);
+    else {
+      await c.run();
+      assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+    }
+    assert.equal(restores,2);
+    assert.equal(c.clips.length,1);
+  }
+});
+test('expired preparation cannot apply late styles and a depleted budget never begins a screenshot',async()=>{
+  const c=await captureFixture();
+  await assert.rejects(c.f.run({...c.plan,phase:'prepare',phaseDeadline:Date.now()-1,captureId:uuid()}),/准备已过期/);
+  await assert.rejects(captureDjiPresentation(c.api,1,{...job,expiresAt:Date.now()+5000},c.plan,djiPhotoPresentation),/准备标注图层.*0005_T/);
+  assert.equal(c.clips.length,0);
+  assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+});
+
+test('only the verified pixel ratio is reused and a zoom change resets it',async()=>{
+  const c=await captureFixture({screenshot:[png(640,512),png(),png(),png()]});
+  await c.run();
+  await c.run();
+  assert.deepEqual(c.clips.map(clip=>clip.scale),[0.64,1.28,1.28]);
+  c.f.context.devicePixelRatio=1.25;
+  await c.run();
+  assert.equal(c.clips[3].scale,1.28/1.25);
 });

@@ -1,5 +1,7 @@
 //! Reuse immutable flight assets, never the station evidence from an old report.
 use super::*;
+mod resume;
+pub(super) use resume::{PhotoResume, prune_partial};
 
 fn key(m: &Mission) -> String {
     evidence::digest(format!("{}:{}:{}", m.start_time, m.end_time, m.mission_name).as_bytes())
@@ -104,7 +106,7 @@ pub(super) fn store_photos(root: &Path, data: &Collected) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> Collected {
+    pub(super) fn fixture() -> Collected {
         let mut data = super::super::tests::sample();
         let mut bytes = vec![];
         {

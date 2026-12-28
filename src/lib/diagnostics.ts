@@ -89,6 +89,8 @@ export function reportFailureDetail(task: { key: string; djiTask?: { taskId?: st
     window: task.mission ? [task.mission.startTime, task.mission.endTime] : null,
     reason: /airinsHistoryRouteMatches\s+is not defined/.test(detail) ? 'extension_script_incomplete'
       : /^ReferenceError:|^TypeError:/.test(detail) ? 'extension_script_failed'
+      : /司空预览恢复未确认/.test(detail) ? 'dji_photo_restore_failed'
+      : /司空标注合成超时/.test(detail) ? 'dji_photo_capture_timeout'
       : /显示区域不完整|截图尺寸不符/.test(detail) ? 'airins_chart_clipped'
       : /尚无 Immediate-Media|照片尚未上传|司空媒体解析失败/.test(detail) ? 'media_not_ready'
       : /司空媒体无照片/.test(detail) ? 'media_no_photo'

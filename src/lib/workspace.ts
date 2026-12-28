@@ -46,7 +46,11 @@ export function flightDisplay(data: MonitorView | null, now = Date.now()) {
 export function isCurrentFlightEvent(event: FlightEvent | null | undefined) {
   return !!event && (preparationRetryAt(event) !== null || ['countdown', 'preparing', 'review_pending', 'ready', 'submitting', 'submitted', 'uncertain', 'flying', 'paused'].includes(event.status));
 }
-export function latestValidRow(data: MonitorView | null, field?: 'potassium' | 'pm25') {
+export type StationReadings = {
+  rows: HourRow[];
+  settings: Pick<WorkspaceSettings, 'potassiumEnabled' | 'pm25Enabled' | 'potassiumThreshold' | 'pm25Threshold'>;
+};
+export function latestValidRow(data: Pick<StationReadings, 'rows'> | null, field?: 'potassium' | 'pm25') {
   return data?.rows.find(row => {
     if (field) {
       const value = row[field];
@@ -55,7 +59,7 @@ export function latestValidRow(data: MonitorView | null, field?: 'potassium' | '
     return [row.potassium, row.pm25].some(value => value != null && Number.isFinite(value));
   });
 }
-export function triggerReading(data: MonitorView | null, now = Date.now()) {
+export function triggerReading(data: StationReadings | null, now = Date.now()) {
   const settings = data?.settings ?? defaultSettings;
   const potassium = latestValidRow(data, 'potassium') ?? data?.rows.find(row => row.potassium != null);
   const pm25 = latestValidRow(data, 'pm25') ?? data?.rows.find(row => row.pm25 != null);

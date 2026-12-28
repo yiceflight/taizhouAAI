@@ -65,8 +65,10 @@ export function RouteSelect({ id, label, routes, value, placeholder, disabled, o
       const target = event.target as Node;
       if (!popup.current?.contains(target) && !trigger.current?.contains(target)) setOpen(false);
     };
-    document.addEventListener('pointerdown', outside); document.addEventListener('focusin', outside);
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('focusin', outside); };
+    // Focus can return to the modal between pointerdown and click. Unmounting
+    // the tree then loses the click. Tab and Escape are handled by keyboard().
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
   }, [open]);
   useEffect(() => { if (unavailable) setOpen(false); }, [unavailable]);
   const keyboard = (event: KeyboardEvent) => {
@@ -106,7 +108,11 @@ export function RouteSelect({ id, label, routes, value, placeholder, disabled, o
     }}>
       <span className="route-select-value">{value ? `${value}${missing ? '（需重新同步或选择）' : ''}` : placeholder}</span><span className="route-select-chevron"><Chevron /></span>
     </button>
-    {open && !unavailable && createPortal(<div ref={popup} className="route-tree-popup" style={position} onKeyDown={keyboard}>
+    {open && !unavailable && createPortal(<div ref={popup} className="route-tree-popup" style={position} onKeyDown={keyboard}
+      onMouseDown={event => {
+        // Keep keyboard focus in the tree without interfering with scrollbar drags.
+        if (event.button === 0 && (event.target as Element).closest('button')) event.preventDefault();
+      }}>
       {routes.some(route => !route.folderPath?.length) && <p className="route-tree-notice">部分航线缺少文件夹信息，请重新同步航线。</p>}
       <ul role="tree" id={`${id}-tree`} aria-label={label} className="route-tree">{folders.map(folder => renderFolder(folder, 1))}</ul>
     </div>, trigger.current?.closest('dialog') ?? document.body)}

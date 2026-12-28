@@ -31,7 +31,7 @@ const leaf = text => ({ textContent: text, getClientRects: () => [1], querySelec
 const domTaskRow = (id, { type = '自动任务', name = '巡查-1', route = '南侧火点巡查航线-副本', planned = ['09:00', '09:23'], actual = ['09:00', '--'] } = {}) => {
   const uuid = `00000000-0000-4000-8000-${String(id).padStart(12,'0')}`;
   const cells = Array.from({ length: 6 }, (_, index) => ({ tagName: 'TD', textContent: ['', '', '', type, name, route][index] }));
-  const group = values => ({ querySelectorAll: selector => selector === '.start-time,.end-time' ? values.map(leaf) : [] });
+  const group = values => ({ querySelector: selector => selector === '.start-time' ? leaf(values[0]) : selector === '.end-time' ? leaf(values[1]) : null });
   return { uuid, row: { getAttribute: key => key === 'data-row-key' ? uuid : null, children: cells, textContent: '', querySelectorAll: selector => selector === '.duration-box .time-content' ? [group(planned), group(actual)] : [] } };
 };
 test('reads all 476 records over bounded API pages without a DOM or navigation', async () => {
@@ -70,11 +70,44 @@ test('copies visible DJI type, route, date and partial actual time into the task
   // The separator must not be treated as a task or erase the active date;
   // keep it separate from the UUID-keyed task.
   const document = { querySelectorAll: () => [{ getAttribute: () => 'date-row', textContent: '2026-09-22', children: [], querySelectorAll: () => [] }, item.row] };
-  const f = fixture({ total: 1, document, map: r => ({ ...r, status: 1, completed_at: null, folder_id: 0, folder_info: null, media_upload_status: 0 }) });
+  const f = fixture({ total: 1, document, map: r => ({ ...r, status: 1, run_at: null, completed_at: null, folder_id: 0, folder_info: null, media_upload_status: 0 }) });
   const task = (await f.run()).tasks[0];
   assert.equal(task.taskType, '自动任务'); assert.equal(task.routeName, '南侧火点巡查航线-副本');
   assert.equal(task.mission.startTime, Date.parse('2026-09-22T01:00:00Z')); assert.equal(task.mission.endTime, 0);
   assert.equal(task.actualTimeMissing, true);
+});
+test('recovers actual times from the matching rendered row across Beijing midnight', async () => {
+  const { document } = parseHTML(`<table><tbody>
+    <tr><td>2026-09-22 今天</td></tr>
+    <tr data-row-key="${row(1).uuid}"><td class="duration-box">
+      <div class="time-content"><span class="start-time">23:35</span><span class="end-time">23:59</span></div>
+      <div class="time-content"><span class="start-time">23:50</span><span class="end-time">00:10</span></div>
+    </td></tr></tbody></table>`);
+  const f = fixture({ total: 1, document, map: r => ({ ...r, begin_at: null, run_at: null, completed_at: null }) });
+  const [task] = (await f.run()).tasks;
+  assert.equal(task.plannedStartTime, Date.parse('2026-09-22T23:35:00+08:00'));
+  assert.equal(task.mission.startTime, Date.parse('2026-09-22T23:50:00+08:00'));
+  assert.equal(task.mission.endTime, Date.parse('2026-09-23T00:10:00+08:00'));
+  assert.equal(task.actualTimeMissing, false);
+});
+test('keeps dated API times when a visible row has older minute labels', async () => {
+  const item = domTaskRow(1, { actual: ['08:57', '09:20'] });
+  const document = { querySelectorAll: () => [{ textContent: '2026-09-22' }, item.row] };
+  const [task] = (await fixture({ total: 1, document }).run()).tasks;
+  assert.equal(task.mission.startTime, Date.parse('2026-09-22T09:00:00+08:00'));
+  assert.equal(task.mission.endTime, Date.parse('2026-09-22T09:25:00+08:00'));
+});
+test('a lone end clock never becomes an actual start time', async () => {
+  const { document } = parseHTML(`<table><tbody><tr><td>2026-09-22</td></tr>
+    <tr data-row-key="${row(1).uuid}"><td class="duration-box">
+      <div class="time-content"><span class="start-time">09:00</span></div>
+      <div class="time-content"><span class="end-time">09:20</span></div>
+    </td></tr></tbody></table>`);
+  const f = fixture({ total: 1, document, map: r => ({ ...r, run_at: null, completed_at: null }) });
+  const [task] = (await f.run()).tasks;
+  assert.equal(task.mission.startTime, 0);
+  assert.equal(task.mission.endTime, Date.parse('2026-09-22T09:20:00+08:00'));
+  assert.equal(task.mediaReady, false);
 });
 test('reads the concrete partial-execution reason from the rendered status tooltip', async()=>{
   const item = domTaskRow(1);
@@ -120,6 +153,41 @@ test('keeps missing media counts unknown instead of persisting 0/0', async () =>
   assert.equal('mediaUploadedCount' in task, false);
   assert.equal('mediaExpectedCount' in task, false);
 });
+for (const [text, ready, count] of [['上传结束（ 2 / 2 ）', true, 2], ['上传结束', true, undefined], ['上传中（0/0）', false, undefined]]) {
+  test('reads the FlightHub media receipt ' + text + ' without inventing counts', async () => {
+    const item = domTaskRow(1);
+    item.row.querySelector = selector => selector === '.media-td' ? { textContent: text } : null;
+    const document = { querySelectorAll: () => [item.row] };
+    const f = fixture({ total: 1, document, map: r => ({ ...r, status: 8, folder_info: null, media_upload_status: 1 }) });
+    const [task] = (await f.run()).tasks;
+    assert.equal(task.mediaReady, ready);
+    assert.equal(task.noMedia, false);
+    assert.equal(task.mediaUploadedCount, count);
+    assert.equal(task.mediaExpectedCount, count);
+  });
+}
+for (const initialCell of [null, { textContent: '' }]) test('waits for a late ' + (initialCell ? 'media label' : 'media cell') + ' after the task name renders', async () => {
+  const item = domTaskRow(1);
+  let elapsed = 0;
+  item.row.querySelector = selector => selector === '.media-td' ? (elapsed >= 400 ? { textContent: '上传结束 (3/3)' } : initialCell) : null;
+  const document = { querySelectorAll: () => [item.row] };
+  const f = fixture({ total: 1, document, map: r => ({ ...r, folder_info: null, media_upload_status: 1 }) });
+  f.context.Date = class extends Date { static now() { return Date.UTC(2026, 11, 2) + elapsed; } };
+  f.context.setTimeout = (resolve, ms) => { elapsed += ms; resolve(); };
+  const [task] = (await f.run()).tasks;
+  assert.equal(task.mediaReady, true);
+  assert.equal(task.mediaExpectedCount, 3);
+  assert.ok(elapsed >= 400 && elapsed <= 2000);
+});
+test('a visible upload in progress waits even when the counters already match', async () => {
+  const item = domTaskRow(1);
+  item.row.querySelector = selector => selector === '.media-td' ? { textContent: '上传中（2/2）' } : null;
+  const document = { querySelectorAll: () => [item.row] };
+  const f = fixture({ total: 1, document, map: r => ({ ...r, media_upload_status: 1, folder_info: null }) });
+  const [task] = (await f.run()).tasks;
+  assert.equal(task.mediaUploadedCount, 2);
+  assert.equal(task.mediaReady, false);
+});
 test('does not treat an in-progress 0/0 upload row as complete', async () => {
   const item = domTaskRow(1);
   item.row.querySelector = selector => selector === '.media-td' ? { textContent: '上传中 (0/0)' } : null;
@@ -130,6 +198,12 @@ test('does not treat an in-progress 0/0 upload row as complete', async () => {
   assert.equal(task.noMedia, false);
   assert.equal('mediaUploadedCount' in task, false);
   assert.equal('mediaExpectedCount' in task, false);
+});
+test('an upload in progress with no folder yet is not an empty flight', async () => {
+  const f = fixture({ total: 1, map: r => ({ ...r, folder_id: 0, folder_info: { uploaded_file_count: 0, expected_file_count: 0 }, media_upload_status: 1 }) });
+  const [task] = (await f.run()).tasks;
+  assert.equal(task.noMedia, false);
+  assert.equal(task.mediaReady, false);
 });
 test('rejects wrong project, missing login, invalid task identity and failed business receipts',async()=>{
   const bad=fixture();bad.location.pathname='/wrong-project';await assert.rejects(bad.run(),/项目不匹配/);assert.equal(bad.requests.length,0);

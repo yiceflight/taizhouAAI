@@ -29,8 +29,9 @@ export function ReportEmailDialog({ reportId, onClose, onSent, onSettings }: { r
   }, [revision]);
   const addRecipients = (raw: string) => {
     try {
-      setRecipients(current => mergeRecipients(current, raw)); setDraft(''); setRemoved(null); setError('');
-    } catch (e) { setError(String(e).replace(/^Error: /, '')); recipientInput.current?.focus(); }
+      const next = mergeRecipients(recipients, raw);
+      setRecipients(next); setDraft(''); setRemoved(null); setError('');
+    } catch (e) { setDraft(raw); setError(String(e).replace(/^Error: /, '')); }
   };
   const removeRecipient = (address: string) => {
     setRemoved(recipients); setRecipients(current => current.filter(value => value !== address)); setError('');
@@ -62,11 +63,15 @@ export function ReportEmailDialog({ reportId, onClose, onSent, onSettings }: { r
               </span>)}
               <input ref={recipientInput} id="report-recipient" type="text" inputMode="email" autoComplete="off" spellCheck={false}
                 aria-describedby="report-recipient-help" placeholder={recipients.length ? '继续添加邮箱' : '输入邮箱后按回车添加'} value={draft} disabled={busy}
-                onInput={event => setDraft(event.currentTarget.value)}
+                onInput={event => { setDraft(event.currentTarget.value); setError(''); }}
                 onBlur={() => { if (draft.trim()) addRecipients(draft); }}
                 onPaste={event => {
                   const value = event.clipboardData.getData('text');
-                  if (/[;,，；\n]/.test(value)) { event.preventDefault(); addRecipients(value); }
+                  if (/[\s,;，；]/.test(value)) {
+                    event.preventDefault();
+                    const input = event.currentTarget;
+                    addRecipients(draft.slice(0, input.selectionStart ?? draft.length) + value + draft.slice(input.selectionEnd ?? draft.length));
+                  }
                 }}
                 onKeyDown={event => {
                   if (event.nativeEvent.isComposing || event.keyCode === 229) return;

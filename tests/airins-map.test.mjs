@@ -28,6 +28,7 @@ const gradient = 'linear-gradient(270deg,' + [
 function fixture({
   url = historyUrl + '?missionId=42', repaint = true, blankRoute = false,
   initialPm = false, oldTrack = 'green', pmTrack = 'red', pm25Values = [55, 60], basemapIcons = false,
+  previewIcons = basemapIcons, previewOffset = 0, previewCoverage = 1, dotted = false, previewLoading = false,
 } = {}) {
   const { document, window } = parseHTML(`<html><body>
     <section class="charts-box" id="so2">
@@ -53,7 +54,7 @@ function fixture({
       <button class="image-preview-close"></button></div>
   </body></html>`);
   const actions = [];
-  const state = { ticks: 0, renderAt: Infinity, layer: 'SO₂', track: oldTrack };
+  const state = { ticks: 0, renderAt: Infinity, layer: initialPm ? 'PM2.5' : 'SO₂', track: oldTrack };
   if (initialPm) {
     document.querySelector('.sensor-select-collection').textContent = 'PM₂.₅ (µg/m³)';
     document.querySelector('.value:last-child').textContent = '50';
@@ -86,11 +87,13 @@ function fixture({
         const data = new Uint8ClampedArray(width * height * 4);
         for (let y = 0; y < height; y++) {
           for (let x = 0; x < width; x++) {
-            const inTrack = !blankRoute && x * 320 >= 40 * width && x * 320 < 281 * width
-              && y * 240 >= 115 * height && y * 240 < 121 * height;
+            const row = y - (source === image ? previewOffset : 0);
+            const visiblePoint = source !== image || ((row - 115) * 241 + x - 40) * 17 % 1446 < Math.round(previewCoverage * 1446);
+            const inTrack = !blankRoute && visiblePoint && x * 320 >= 40 * width && x * 320 < 281 * width
+              && row * 240 >= 115 * height && row * 240 < 121 * height && (!dotted || x % 6 < 3);
             const i = 4 * (y * width + x);
             // Warm satellite details can outnumber the route's colored pixels.
-            const icon = basemapIcons && x % 14 < 4 && y % 14 < 4;
+            const icon = (source === image ? previewIcons : basemapIcons) && x % 14 < 4 && y % 14 < 4;
             data[i] = inTrack ? color[0] : icon ? 174 : 48;
             data[i + 1] = inTrack ? color[1] : icon ? 135 : 48;
             data[i + 2] = inTrack ? color[2] : icon ? 80 : 48;
@@ -115,6 +118,7 @@ function fixture({
     actions.push('export ' + state.layer);
     modal.removeAttribute('hidden');
     close.removeAttribute('hidden');
+    if (previewLoading) modal.classList.add('el-loading-mask');
   });
   close.addEventListener('click', () => {
     actions.push('close preview');
@@ -131,6 +135,8 @@ function fixture({
     }),
     setTimeout(fn) {
       state.ticks++;
+      state.onTick?.();
+      modal.classList.remove('el-loading-mask');
       if (state.ticks >= state.renderAt) {
         state.layer = 'PM2.5';
         state.track = pmTrack;
@@ -140,7 +146,7 @@ function fixture({
   };
   const job = { missionId: 42, pm25Values };
   const evaluate = expression => vm.runInNewContext(expression, context);
-  return { document, actions, evaluate, run: () => evaluate(`(${airinsMap.toString()})(${JSON.stringify(job)})`) };
+  return { document, actions, state, evaluate, run: () => evaluate(`(${airinsMap.toString()})(${JSON.stringify(job)})`) };
 }
 
 test('clicks the left PM2.5 card header, waits for its map and exports the whole image', async () => {
@@ -156,7 +162,7 @@ test('clicks the left PM2.5 card header, waits for its map and exports the whole
   assert.deepEqual({ ...map.crop }, { x: 0, y: 0, width: 320, height: 240 });
 });
 
-test('uses the platform selection marker when a theme overrides the painted card color', async () => {
+test('selects PM2.5 by its label even when the browser theme changes card colors', async () => {
   const f = fixture();
   const card = f.document.querySelector('#pm25');
   card.querySelector('.top').addEventListener('click', () => {
@@ -177,13 +183,80 @@ test('checks the connected PM track independently of scattered warm-colored base
   const f = fixture({ initialPm: true, oldTrack: 'red', pmTrack: 'red', basemapIcons: true });
   const map = await f.run();
   assert.equal(map.method, 'airins-pm25-card-export-v2');
-  assert.deepEqual(f.actions, ['select PM2.5 header', 'export PM2.5', 'close preview']);
+  assert.deepEqual(f.actions, ['export PM2.5', 'close preview']);
 });
 
 test('rejects a different flight before touching the map', async () => {
   const f = fixture({ url: historyUrl + '?missionId=7' });
   await assert.rejects(f.run(), /航次/);
   assert.deepEqual(f.actions, []);
+});
+
+test('matches a solid or dotted route when the preview adds warm basemap details', async () => {
+  for (const dotted of [false, true]) {
+    const f = fixture({ previewIcons: true, dotted, pm25Values: [138, 246] });
+    assert.equal((await f.run()).originalDataUrl, redTrackPng);
+  }
+});
+
+test('waits for the preview loading mask to clear before checking the selected layer', async () => {
+  const f = fixture({ previewLoading: true });
+  assert.equal((await f.run()).recoveryAttempt, 0);
+});
+
+test('accepts a loaded, correct preview despite partial pixel agreement', async () => {
+  for (const previewCoverage of [0.75, 0.891]) {
+    const f = fixture({ previewCoverage, pm25Values: [138, 246] });
+    assert.equal((await f.run()).recoveryAttempt, 0);
+    assert.deepEqual(f.actions, ['select PM2.5 header', 'export PM2.5', 'close preview']);
+  }
+});
+
+test('reselects a remounted card and waits through rendering, disabled export and a slow preview', async () => {
+  const f = fixture();
+  const header = f.document.querySelector('#pm25 .top');
+  const button = f.document.querySelector('.image-preview-control');
+  const img = f.document.querySelector('.image-preview-content img');
+  let clickedAt, exportedAt;
+  header.addEventListener('click', () => {
+    f.document.querySelector('.sensor-select-collection').textContent = 'SO₂ (ppm)';
+    const replacement = header.cloneNode(true);
+    replacement.getClientRects = () => [{}];
+    replacement.addEventListener('click', () => {
+      clickedAt = f.state.ticks;
+      f.document.querySelector('.sensor-select-collection').textContent = 'PM₂.₅ (µg/m³)';
+      button.disabled = true;
+    });
+    header.replaceWith(replacement);
+  });
+  button.addEventListener('click', () => { exportedAt = f.state.ticks; img.complete = false; });
+  f.state.onTick = () => {
+    const elapsed = f.state.ticks - clickedAt;
+    if (elapsed === 4) button.disabled = false;
+    if (elapsed === 7) button.classList.add('rendering-mask');
+    if (elapsed === 12) button.classList.remove('rendering-mask');
+    if (f.state.ticks - exportedAt === 16) img.complete = true;
+  };
+  assert.equal((await f.run()).recoveryAttempt, 0);
+  assert.ok(exportedAt >= clickedAt + 17);
+  assert.deepEqual(f.actions, ['select PM2.5 header', 'export PM2.5', 'close preview']);
+});
+
+test('closes an existing preview before selecting the metric and waits for its replacement PNG', async () => {
+  const f = fixture();
+  const img = f.document.querySelector('.image-preview-content img');
+  f.document.querySelector('.image-preview-dialog').removeAttribute('hidden');
+  img.src = greenTrackPng;
+  f.document.querySelector('.image-preview-control').addEventListener('click', () => {
+    f.state.onTick = () => { img.src = redTrackPng; };
+  });
+  assert.equal((await f.run()).originalDataUrl, redTrackPng);
+  assert.deepEqual(f.actions, ['close preview', 'select PM2.5 header', 'export PM2.5', 'close preview']);
+});
+
+test('shared basemap details cannot hide a displaced same-color route', async () => {
+  const f = fixture({ basemapIcons: true, previewOffset: 30 });
+  await assert.rejects(f.run(), /预览/);
 });
 
 test('refuses an absent PM2.5 card or missing map canvas', async () => {
@@ -231,7 +304,7 @@ test('refuses an already-selected PM2.5 map painted green when all raw values ex
   // Even the image preview agrees with the wrong live map in this case.
   f.document.querySelector('.image-preview-content img').src = greenTrackPng;
   await assert.rejects(f.run(), /浓度|采样|地图|轨迹|渲染|图层/);
-  assert.ok(f.actions.includes('select PM2.5 header'));
+  assert.ok(!f.actions.some(action => action.startsWith('export')));
 });
 
 test('accepts matching red tracks across a selection change when valid PM2.5 samples support red', async () => {

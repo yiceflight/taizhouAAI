@@ -8,7 +8,7 @@ export type LocalFlightEvent = { id:string; observedAt:string; name:string; stat
 
 export type DjiTask = { mission: Mission; status: string; mediaReady: boolean; noMedia?: boolean; taskId?: string; mediaFolderId?: number | null; mediaUploadedCount?: number; mediaExpectedCount?: number; plannedStartTime?: number; actualTimeMissing?: boolean; taskType?: string; routeName?: string; partialReason?: string };
 export const flightKey = (mission: Mission) => `flight-${mission.startTime}-${mission.endTime}-${mission.missionName}`;
-export type PatrolTask = { key: string; mission: Mission | null; report: FlightSummary | null; localEvent?: LocalFlightEvent; djiTask?: DjiTask };
+export type PatrolTask = { key: string; mission: Mission | null; report: FlightSummary | null; localEvent?: LocalFlightEvent; djiTask?: DjiTask; ambiguousExecution?: boolean };
 const beijingDate = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
 export const shanghaiDay = (value: number) => value > 0 && Number.isFinite(value)
   ? beijingDate.format(value)
@@ -45,8 +45,11 @@ export function djiMediaFolderUrl(folderId?: number | null): string {
 export function airinsMissionUrl(mission: Mission): string {
   return `${AIRINS_HISTORY_URL}?missionId=${encodeURIComponent(mission.missionId)}`;
 }
+export function isExceedanceMission(mission: Pick<Mission, 'missionName'>): boolean {
+  return /^(?:钾离子超标巡查|PM2\.5超标巡查)-\d{8}-\d{2}$/.test(mission.missionName);
+}
 export function missionOriginLabel(mission: Pick<Mission, 'missionName'>): string {
-  if (/^(?:钾离子超标巡查|PM2\.5超标巡查)-\d{8}-\d{2}$/.test(mission.missionName)) return '本应用 · 自动巡查';
+  if (isExceedanceMission(mission)) return '本应用 · 自动巡查';
   if (/^手动巡查-\d{8}-\d{2}-[a-f0-9]{8}$/.test(mission.missionName)) return '本应用 · 手动起飞';
   if (/^司空填写演练-\d{8}-\d{2}$/.test(mission.missionName)) return '本应用 · 填写演练';
   return '司空平台任务';
@@ -127,8 +130,11 @@ export function patrolTasks(missions: Mission[], reports: FlightSummary[], local
   const tasks = new Map<string, PatrolTask>();
   const nearStart = (a: Mission, b: Mission) => a.startTime > 0 && b.startTime > 0
     && Math.abs(a.startTime - b.startTime) <= 300000;
+  // A nearby short flight may have landed before sampling even started.
+  const overlaps = (a: Mission, b: Mission) => a.startTime < b.endTime && b.startTime < a.endTime;
   const nearTime = (a: Mission, b: Mission) => nearStart(a, b) && a.endTime > a.startTime && b.endTime > b.startTime
     && Math.abs(a.endTime - b.endTime) <= 300000;
+  const executionKey = (task: DjiTask) => task.taskId ? `dji-${task.taskId}` : flightKey(task.mission);
   // Airins and FlightHub do not always stop their clocks at the same point:
   // the records in the live pages can share a takeoff minute while their end
   // times differ by several minutes. Prefer a complete window match, then use
@@ -136,25 +142,36 @@ export function patrolTasks(missions: Mission[], reports: FlightSummary[], local
   // has the same start window, because that would attach the sampling link to
   // the wrong flight.
   const executionMatches = (targets: PatrolTask[], mission: Mission) => {
-    const candidates = targets.filter(task => task.mission && nearStart(task.mission, mission));
+    const candidates = targets.filter(task => task.mission && nearStart(task.mission, mission) && overlaps(task.mission, mission));
     const complete = candidates.filter(task => nearTime(task.mission!, mission));
     return (complete.length === 1 ? complete : candidates).filter(task =>
       djiTasks.filter(t => nearStart(t.mission, task.mission!)).length === 1,
     );
   };
   // A DJI execution is an identity, not a fuzzy match to another DJI execution.
-  djiTasks = [...new Map(djiTasks.filter(t => (t.mission.startTime || t.plannedStartTime || 0) > clearedAt).map(t => [t.taskId ? `dji-${t.taskId}` : flightKey(t.mission), t])).values()];
+  djiTasks = [...new Map(djiTasks.filter(t => (t.mission.startTime || t.plannedStartTime || 0) > clearedAt).map(t => [executionKey(t), t])).values()];
   if (clearedAt > 0) {
     missions = missions.filter(mission => mission.startTime > clearedAt);
     reports = reports.filter(report => report.createdAt > clearedAt && (!report.mission || report.mission.startTime > clearedAt));
   }
+  const executions = new Map<string, DjiTask | null>();
+  for (const execution of djiTasks) {
+    if (execution.actualTimeMissing || execution.mission.startTime <= 0 || execution.mission.endTime <= execution.mission.startTime) continue;
+    const key = flightKey(execution.mission);
+    executions.set(key, executions.has(key) ? null : execution);
+  }
+  // Older retries sometimes saved a second photo-only copy without the
+  // local receipt. Keep the copy with the receipt for the same execution.
+  const recordedFlights = new Set(reports.flatMap(report => report.localEventId && report.mission && !report.mission.missionId
+    && executions.get(flightKey(report.mission)) ? [flightKey(report.mission)] : []));
   for (const report of [...reports].sort((a, b) => b.createdAt - a.createdAt)) {
+    if (!report.localEventId && report.mission && !report.mission.missionId && recordedFlights.has(flightKey(report.mission))) continue;
     const key = report.mission?.missionId ? `mission-${report.mission.missionId}` : report.localEventId ? `event-${report.localEventId}` : report.mission ? flightKey(report.mission) : `report-${report.id}`;
     if (!tasks.has(key)) tasks.set(key, { key, mission: report.mission ?? null, report });
   }
   for (const mission of missions) {
     const key = `mission-${mission.missionId}`;
-    const aliases = [...tasks.values()].filter(task => task.mission && !task.mission.missionId && nearStart(task.mission, mission)
+    const aliases = [...tasks.values()].filter(task => task.mission && !task.mission.missionId && nearStart(task.mission, mission) && overlaps(task.mission, mission)
       && missions.filter(m => nearStart(m, task.mission!)).length === 1
       && djiTasks.filter(t => nearStart(t.mission, mission)).length <= 1);
     const linked = aliases.length === 1 ? aliases[0] : null;
@@ -162,33 +179,52 @@ export function patrolTasks(missions: Mission[], reports: FlightSummary[], local
     tasks.set(key, { key, mission, report: tasks.get(key)?.report ?? linked?.report ?? null });
   }
   const associationTargets = [...tasks.values()];
+  // Reports save the DJI plan name and actual window. Reserve an unambiguous
+  // exact match before considering nearby sampling clocks, in either list order.
+  const exactReports = new Map<DjiTask, PatrolTask>();
+  for (const task of associationTargets) {
+    const saved = task.report?.mission;
+    if (!saved || saved.startTime <= 0 || saved.endTime <= saved.startTime) continue;
+    const execution = executions.get(flightKey(saved));
+    if (execution && !exactReports.has(execution)) exactReports.set(execution, task);
+  }
+  const reserved = new Set(exactReports.values());
+  const remaining = associationTargets.filter(task => !reserved.has(task));
   for (const djiTask of djiTasks) {
     const mission = djiTask.mission;
     if ((mission.startTime || djiTask.plannedStartTime || 0) <= clearedAt) continue;
     // Airins may return a generated timestamp as the mission name. Keep the
     // Airins ID/location for the link, but use a unique execution-time match
     // so nearby executions remain separate.
-    const matches = executionMatches(associationTargets, mission);
+    const exact = exactReports.get(djiTask);
+    const matches = exact ? [exact] : executionMatches(remaining, mission);
     if (matches.length === 1) {
       matches[0].djiTask = djiTask;
+      // A receipt or a late sampling link must not change the running job's key.
+      matches[0].key = executionKey(djiTask);
       // Keep Airins id/location for sampling links, but display and save the
       // authoritative DJI plan name.
       matches[0].mission = { ...matches[0].mission!, missionName: mission.missionName };
     }
     else {
-      const key = djiTask.taskId ? `dji-${djiTask.taskId}` : flightKey(mission);
-      tasks.set(key, { key, mission, report: tasks.get(key)?.report ?? null, djiTask });
+      const key = executionKey(djiTask);
+      tasks.set(key, { key, mission, report: tasks.get(key)?.report ?? null, djiTask,
+        ambiguousExecution: executions.get(flightKey(mission)) === null });
     }
+  }
+  const receipts = new Map<string, PatrolTask>();
+  for (const task of tasks.values()) {
+    if (task.report?.localEventId) receipts.set(task.report.localEventId, task);
   }
   for (const event of [...records, ...(localEvent ? [localEvent] : [])]) {
     if (event.status === 'dismissed') continue;
-    const linked = tasks.get(`event-${event.id}`);
+    const linked = receipts.get(event.id) ?? tasks.get(`event-${event.id}`);
     if (linked) {
       linked.localEvent = event;
       if (!linked.report && !linked.mission?.missionId) linked.mission = localFlightMission(event);
       continue;
     }
-    const matches = [...tasks.values()].filter(task => task.mission?.missionName === event.name && (!event.flightTime || Math.abs(task.mission.startTime - event.flightTime.startTime) <= 300000));
+    const matches = [...tasks.values()].filter(task => !task.report?.localEventId && task.mission?.missionName === event.name && (!event.flightTime || Math.abs(task.mission.startTime - event.flightTime.startTime) <= 300000));
     if (matches.length === 1) {
       matches[0].localEvent = event;
     } else {

@@ -682,10 +682,10 @@ pub struct DjiTask {
     pub media_ready: bool,
     #[serde(default)]
     pub no_media: bool,
-    #[serde(default)]
-    pub media_uploaded_count: u64,
-    #[serde(default)]
-    pub media_expected_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_uploaded_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_expected_count: Option<u64>,
 }
 fn read_dji_tasks(db: &rusqlite::Connection) -> Result<Vec<DjiTask>, String> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS dji_report_tasks (task_key TEXT PRIMARY KEY, payload TEXT NOT NULL)").map_err(|e| e.to_string())?;
@@ -1714,9 +1714,60 @@ fn report_key(mission: &Mission, local_event_id: Option<&str>) -> String {
         )
     }
 }
+// Only the writer holding SAVE_LOCK knows whether this save created the
+// first version. Keep that one-time result out of the stored summary.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveOutcome {
+    #[serde(flatten)]
+    summary: Summary,
+    first_save: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    station: Option<ReportStation>,
+}
+
+#[derive(Serialize)]
+struct ReportStation {
+    settings: StationThresholds,
+    rows: Vec<crate::monitoring::HourRow>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StationThresholds {
+    potassium_enabled: bool,
+    pm25_enabled: bool,
+    potassium_threshold: f64,
+    pm25_threshold: f64,
+}
+
+// Send only the takeoff window from the same station response used by Word.
+fn report_station(data: &Collected) -> Option<ReportStation> {
+    let evidence = data.evidence.as_ref()?;
+    let settings = StationThresholds {
+        potassium_enabled: evidence.potassium_enabled?,
+        pm25_enabled: evidence.pm25_enabled?,
+        potassium_threshold: evidence.potassium_threshold?,
+        pm25_threshold: evidence.pm25_threshold?,
+    };
+    let start = data.mission.start_time;
+    let lower = date(start - 3 * 3_600_000, "%Y-%m-%d %H:%M:%S");
+    let upper = date(start, "%Y-%m-%d %H:%M:%S");
+    let mut rows: Vec<_> = evidence.city_hours.iter()
+        .filter(|hour| hour.time >= lower && hour.time <= upper)
+        .map(|hour| crate::monitoring::HourRow {
+            time: hour.time.clone(),
+            potassium: hour.potassium,
+            pm25: hour.pm25,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.time.cmp(&a.time));
+    Some(ReportStation { settings, rows })
+}
+
 #[cfg(test)]
 fn persist(root: &Path, data: &Collected, charts: &[String; 2], regenerate: bool) -> Result<Summary, String> {
-    persist_flight_report(root, data, charts, regenerate, false)
+    persist_flight_report(root, data, charts, regenerate, false).map(|outcome| outcome.summary)
 }
 fn persist_flight_report(
     root: &Path,
@@ -1724,7 +1775,7 @@ fn persist_flight_report(
     charts: &[String; 2],
     regenerate: bool,
     automatic: bool,
-) -> Result<Summary, String> {
+) -> Result<SaveOutcome, String> {
     // Serialize the lookup and commit; normal saves reuse the latest report.
     static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SAVE_LOCK.lock().map_err(|_| "报告保存锁异常，请重试")?;
@@ -1738,7 +1789,11 @@ fn persist_flight_report(
     });
     if !regenerate {
         if let Some(existing) = existing {
-            return Ok(existing.clone());
+            return Ok(SaveOutcome {
+                summary: existing.clone(),
+                first_save: false,
+                station: None,
+            });
         }
     }
     // Upgrading a photo-only report changes its Airins identity. Persist the
@@ -1856,7 +1911,12 @@ fn persist_flight_report(
         fs::write(temp.join("air-quality.csv"), csv).map_err(|e| e.to_string())?;
         require_report_day(automatic, data.mission.start_time, Utc::now())?;
         fs::rename(&temp, &dest).map_err(|e| e.to_string())?;
-        Ok(summary)
+        let first_save = !regenerate && predecessor.is_none();
+        Ok(SaveOutcome {
+            summary,
+            first_save,
+            station: if first_save && automatic { report_station(data) } else { None },
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&temp);
@@ -1870,7 +1930,7 @@ pub async fn save_flight_report(
     charts: [String; 2],
     regenerate: Option<bool>,
     automatic: Option<bool>,
-) -> Result<Summary, String> {
+) -> Result<SaveOutcome, String> {
     let automatic = automatic.unwrap_or(false);
     require_report_day(automatic, data.mission.start_time, Utc::now())?;
     let access = crate::data_reset::access(&app)?;
@@ -1947,6 +2007,13 @@ pub fn list_flight_reports(app: tauri::AppHandle) -> Result<Vec<Summary>, String
     let _access = crate::data_reset::access(&app)?;
     read_summaries(&root(&app)?)
 }
+fn needs_report_source(summary: &Summary) -> bool {
+    summary.issue_count.is_none()
+        || summary.mission.is_none()
+        || (!summary.without_air_data && summary.air_url.is_empty())
+        || summary.media_url.is_empty()
+}
+
 fn read_summaries(root: &Path) -> Result<Vec<Summary>, String> {
     let mut items = vec![];
     for item in fs::read_dir(root).map_err(|e| e.to_string())? {
@@ -1956,8 +2023,12 @@ fn read_summaries(root: &Path) -> Result<Vec<Summary>, String> {
         }
         if let Ok(b) = fs::read(p.join("summary.json")) {
             if let Ok(mut summary) = serde_json::from_slice::<Summary>(&b) {
-                // Older reports stored the mission only in source.json. Recover the
-                // association and platform URLs without rewriting or deleting files.
+                // source.json includes full-size photos and maps. Only legacy
+                // summaries need it. Photo-only reports have no Airins URL.
+                if !needs_report_source(&summary) {
+                    items.push(summary);
+                    continue;
+                }
                 if let Ok(bytes) = fs::read(p.join("source.json")) {
                     if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                         if summary.issue_count.is_none() {
@@ -2049,6 +2120,22 @@ mod tests {
         let old = at("2026-11-29T09:03:00+08:00").timestamp_millis();
         assert!(require_report_day(true, old, before_midnight).is_err());
         assert!(require_report_day(false, old, before_midnight).is_ok());
+    }
+    #[test]
+    fn unknown_media_counts_survive_a_database_round_trip() {
+        let mut db = crate::monitoring::connect(Path::new(":memory:")).unwrap();
+        let task = json!({
+            "taskId": Uuid::new_v4().to_string(),
+            "mission":{"missionId":0,"missionName":"巡查","startTime":1790031600000_i64,"endTime":1790032800000_i64,"geoLocation":""},
+            "status":"部分执行","mediaReady":false
+        });
+        persist_dji_tasks(&mut db, &json!({
+            "url":format!("https://fh.dji.com{PROJECT}#/plan"), "tasks":[task], "cursor":null
+        })).unwrap();
+        let rows = serde_json::to_value(read_dji_tasks(&db).unwrap()).unwrap();
+        assert!(rows[0].get("mediaReady").is_some());
+        assert!(rows[0].get("mediaUploadedCount").is_none());
+        assert!(rows[0].get("mediaExpectedCount").is_none());
     }
     #[test]
     fn completed_large_sweep_prunes_deleted_tasks() {
@@ -2808,8 +2895,8 @@ mod tests {
                 status: "执行成功".into(),
                 media_ready: true,
                 no_media: false,
-                media_uploaded_count: 2,
-                media_expected_count: 2,
+                media_uploaded_count: Some(2),
+                media_expected_count: Some(2),
             }),
             anomaly_count: Some(99), // Photo groups, rather than this legacy field, drive 表1.
             ..Default::default()
@@ -3098,10 +3185,67 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn email_station_uses_saved_thresholds_and_newest_hours_before_takeoff() {
+        let mut data = sample();
+        let hour = |time: &str, potassium, pm25| evidence::CityHour {
+            time: format!("2026-09-22 {time}:00"),
+            potassium,
+            pm25,
+            source_url: String::new(),
+            synced_at: String::new(),
+        };
+        data.evidence = Some(Evidence {
+            potassium_enabled: Some(false),
+            pm25_enabled: Some(true),
+            potassium_threshold: Some(1.5),
+            pm25_threshold: Some(60.0),
+            city_hours: vec![
+                hour("04:00", Some(5.0), Some(120.0)),
+                hour("06:00", None, Some(61.0)),
+                hour("08:00", Some(8.0), Some(120.0)),
+                hour("07:00", Some(0.0), None),
+            ],
+            ..Default::default()
+        });
+        // Flight starts at 07:01 Beijing time, so 04:00 has already expired.
+        let station = serde_json::to_value(report_station(&data).unwrap()).unwrap();
+        assert_eq!(station["settings"]["potassiumEnabled"], false);
+        assert_eq!(station["settings"]["pm25Threshold"], 60.0);
+        assert_eq!(station["rows"], json!([
+            {"time":"2026-09-22 07:00:00", "potassium":0.0, "pm25":null},
+            {"time":"2026-09-22 06:00:00", "potassium":null, "pm25":61.0}
+        ]));
+    }
+    #[test]
+    fn only_first_save_signals_automatic_email_eligibility() {
+        let root = tempfile::tempdir().unwrap();
+        let data = photo_only_sample();
+        let charts = [String::new(), String::new()];
+        let save = |regenerate| {
+            let result = persist_flight_report(root.path(), &data, &charts, regenerate, false).unwrap();
+            serde_json::to_value(result).unwrap()
+        };
+        let first = save(false);
+        let reuse = save(false);
+        let revision = save(true);
+        assert_eq!(first["firstSave"], true);
+        assert_eq!(first["id"], reuse["id"]);
+        assert_eq!(reuse["firstSave"], false);
+        assert_ne!(revision["id"], first["id"]);
+        assert_eq!(revision["firstSave"], false);
+        let history = serde_json::to_value(read_summaries(root.path()).unwrap()).unwrap();
+        assert!(history[0].get("firstSave").is_none());
+        let full = sample();
+        let upgrade = persist_flight_report(root.path(), &full, &[PNG.into(), PNG.into()], false, false).unwrap();
+        assert!(!upgrade.first_save);
+        assert_eq!(upgrade.summary.supersedes_report_id.as_deref(), revision["id"].as_str());
+    }
+    #[test]
     fn sampling_upgrade_persists_one_visible_report_across_reload_and_revisions() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir_all(&root).unwrap();
-        let full = sample();
+        let mut full = sample();
+        full.local_event_id = Some(Uuid::new_v4().to_string());
         let mut partial = full.clone();
         partial.without_air_data = true;
         partial.mission.mission_id = 0;
@@ -3169,6 +3313,18 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn complete_summaries_do_not_require_original_images() {
+        let root = tempfile::tempdir().unwrap();
+        let mut summary = persist(root.path(), &sample(), &[PNG.into(), PNG.into()], false).unwrap();
+        assert!(!needs_report_source(&summary));
+        summary.air_url.clear();
+        assert!(needs_report_source(&summary));
+        summary.without_air_data = true;
+        assert!(!needs_report_source(&summary));
+        summary.issue_count = None;
+        assert!(needs_report_source(&summary));
+    }
+    #[test]
     fn legacy_reports_recover_missions_and_keep_only_latest_without_deleting_files() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir_all(&root).unwrap();
@@ -3224,14 +3380,14 @@ mod tests {
             .map(|_| {
                 let root = root.clone();
                 std::thread::spawn(move || {
-                    persist(&root, &sample(), &[PNG.into(), PNG.into()], false)
+                    persist_flight_report(&root, &sample(), &[PNG.into(), PNG.into()], false, false)
                         .unwrap()
-                        .id
                 })
             })
             .collect();
-        let ids: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
-        assert!(ids.iter().all(|id| id == &ids[0]));
+        let saves: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
+        assert!(saves.iter().all(|save| save.summary.id == saves[0].summary.id));
+        assert_eq!(saves.iter().filter(|save| save.first_save).count(), 1);
         assert_eq!(read_summaries(&root).unwrap().len(), 1);
         fs::remove_dir_all(root).unwrap();
     }

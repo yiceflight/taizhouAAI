@@ -13,7 +13,7 @@ export async function readDjiTasks(expectedUrl, options = {}) {
   // the rendered row carries the human-facing type and route columns. Keep
   // both sources together so the client can reproduce the same row the user
   // sees in 司空 instead of inventing a local route or task type.
-  const visibleRows = async deadline => {
+  const visibleRows = async (deadline, firstPage) => {
     if (typeof document === 'undefined') return new Map();
     const rows = new Map();
     let date = '';
@@ -49,13 +49,30 @@ export async function readDjiTasks(expectedUrl, options = {}) {
       const parsed = Date.parse(`${day}T${time}:00+08:00`);
       return Number.isFinite(parsed) ? parsed : 0;
     };
+    const readClock = (group, selector) => timestamp(date, group?.querySelector(selector)?.textContent);
     // A cold plan page may initially contain only a date separator. Give
     // task cells a brief opportunity to appear, within the first read's budget.
     const tableRows = () => [...document.querySelectorAll('tbody tr, tr[role="row"]')];
     const hasTaskCells = row => row.querySelector?.('.plan-name-wrapper, .action-box')
       || row.querySelectorAll?.('.duration-box .time-content')?.length > 0;
+    const readMedia = row => {
+      const cell = row.querySelector?.('.media-td') || [...(row.children || [])].find(cell =>
+        cell.tagName === 'TD' && /上传结束|上传中|无媒体文件/.test(cell.textContent));
+      const text = clean(cell?.textContent).normalize('NFKC');
+      if (text.includes('无媒体文件')) return { noMedia: true };
+      const counts = text.match(/\(\s*(\d+)\s*\/\s*(\d+)\s*\)/);
+      const ready = text.includes('上传结束') ? true : text.includes('上传中') ? false : undefined;
+      if (counts) return { uploaded: Number(counts[1]), expected: Number(counts[2]), ready };
+      return ready === undefined ? undefined : { ready };
+    };
+    // Wait only for matching rows that still need an upload receipt. Other
+    // tables or an already complete API response need no additional delay.
+    const awaitingMedia = new Set(firstPage.filter(task => task.status !== 1 && task.status !== 7
+      && task.media_upload_status !== 2 && (task.folder_id || task.media_upload_status !== 0))
+      .map(task => task.uuid));
+    const pendingMedia = row => awaitingMedia.has(row.getAttribute?.('data-row-key')) && !readMedia(row);
     let snapshot = tableRows();
-    while (!snapshot.some(hasTaskCells) && Date.now() < deadline) {
+    while (Date.now() < deadline && (!snapshot.some(hasTaskCells) || snapshot.some(pendingMedia))) {
       await new Promise(resolve => setTimeout(resolve, Math.min(200, deadline - Date.now())));
       snapshot = tableRows();
     }
@@ -68,27 +85,16 @@ export async function readDjiTasks(expectedUrl, options = {}) {
       const isTaskRow = groups.length > 0 || !!row.querySelector?.('.plan-name-wrapper, .action-box');
       if (!isTaskRow) {
         const heading = clean(row.textContent);
-        const match = heading.match(/^(\d{4}-\d{2}-\d{2})(?:今天|昨天)?$/);
+        const match = heading.match(/^(\d{4}-\d{2}-\d{2})\s*(?:今天|昨天)?$/);
         if (match) date = match[1];
         continue;
       }
       const key = row.getAttribute('data-row-key');
       if (!key) continue;
-      const planned = groups[0] ? [...groups[0].querySelectorAll('.start-time,.end-time')].map(clean) : [];
-      const actual = groups[1] ? [...groups[1].querySelectorAll('.start-time,.end-time')].map(clean) : [];
-      const mediaCell = row.querySelector?.('.media-td') || cells.find(cell => /上传结束|上传中|无媒体文件|媒体/.test(clean(cell.textContent)));
-      const mediaText = clean(mediaCell?.textContent);
-      const mediaCounts = mediaText.match(/\((\d+)\s*\/\s*(\d+)\)/);
-      const media = /无媒体文件/.test(mediaText)
-        ? { noMedia: true, ready: true }
-        : mediaCounts
-          ? { uploaded: Number(mediaCounts[1]), expected: Number(mediaCounts[2]), ready: /上传结束/.test(mediaText) || (Number(mediaCounts[2]) > 0 && Number(mediaCounts[1]) >= Number(mediaCounts[2])) }
-          : undefined;
       rows.set(key, {
-        plannedStartTime: timestamp(date, planned[0]),
-        plannedEndTime: timestamp(date, planned[1]),
-        actualStartTime: timestamp(date, actual[0]),
-        actualEndTime: timestamp(date, actual[1]),
+        plannedStartTime: readClock(groups[0], '.start-time'),
+        actualStartTime: readClock(groups[1], '.start-time'),
+        actualEndTime: readClock(groups[1], '.end-time'),
         taskType: clean(cells[3]?.textContent),
         planName: clean(cells.find(cell => cell.querySelector?.('.plan-name-wrapper'))?.textContent || cells[4]?.textContent),
         // The route is a link in the current FlightHub table. Prefer that
@@ -96,7 +102,7 @@ export async function readDjiTasks(expectedUrl, options = {}) {
         // retain the historical index fallback for older page revisions and
         // the lightweight test DOM.
         routeName: clean(cells.find(cell => cell.querySelector?.('a'))?.textContent || cells[5]?.textContent),
-        media,
+        media: readMedia(row),
       });
     }
     for (const [key, row] of rows) {
@@ -135,8 +141,12 @@ export async function readDjiTasks(expectedUrl, options = {}) {
     // Keep minute precision compatible with previously persisted DOM receipts.
     const stamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? Math.floor(Date.parse(value) / 60000) * 60000 : 0;
     const rendered = visible.get(row.uuid);
-    const startTime = rendered?.actualStartTime || stamp(row.run_at);
-    const endTime = rendered?.actualEndTime || stamp(row.completed_at);
+    // Prefer dated API timestamps. Rendered clocks share a date heading even
+    // when a flight lands after midnight.
+    const startTime = stamp(row.run_at) || rendered?.actualStartTime || 0;
+    const completed = stamp(row.completed_at);
+    let endTime = completed || rendered?.actualEndTime || 0;
+    if (!completed && endTime && endTime < startTime && endTime + 86400000 <= Date.now()) endTime += 86400000;
     const plannedStartTime = stamp(row.begin_at) || rendered?.plannedStartTime || 0;
     const actualTimeMissing = !startTime || !endTime || endTime <= startTime;
     if (!plannedStartTime || endTime > Date.now() || (!actualTimeMissing && endTime - startTime >= 86400000)) throw new Error('司空任务时间无效');
@@ -158,11 +168,9 @@ export async function readDjiTasks(expectedUrl, options = {}) {
     // FlightHub can render the upload result before folder_info is present in
     // the list response. Only an explicit no-media receipt may mark a task as
     // empty; unknown counts must not become a misleading 0/0 in the client.
-    const apiExplicitEmpty = !renderedMedia && !mediaFolderId && validCount(apiCount) && validCount(apiUploaded) && apiCount === 0 && apiUploaded === 0;
     const noMedia = renderedMedia?.noMedia === true
-      || apiExplicitEmpty
       || (!renderedMedia && !mediaFolderId && !hasCounts && row.media_upload_status === 0);
-    const uploadedAll = !noMedia && (renderedMedia?.ready === true || (hasCounts && count > 0 && uploaded >= count) || (!hasCounts && row.media_upload_status === 2));
+    const uploadedAll = renderedMedia?.ready ?? (hasCounts ? count > 0 && uploaded >= count : row.media_upload_status === 2);
     // FlightHub's task table reads wayline.name from this same list response.
     // Multi-wayline executions display the ordered progress names joined by 、.
     // Read every API page, independent of the visible tab's filters/pagination.
@@ -186,7 +194,7 @@ export async function readDjiTasks(expectedUrl, options = {}) {
   // even if FlightHub hasn't rendered the table or another panel is spinning.
   const rowDeadline = Date.now() + 2000;
   const first = await request(1);
-  if (first.list.length) visible = await visibleRows(rowDeadline);
+  if (first.list.length) visible = await visibleRows(rowDeadline, first.list);
   const tasks = new Map(first.list.map(row => { const task = normalize(row); return [task.taskId, task]; }));
   const lastPage = Math.max(1, Math.ceil(first.pagination.total / 50));
   // New executions can shift every later page. Restart the historical sweep

@@ -38,8 +38,8 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
   const [routes, setRoutes] = useState<RoutesView | null>(availableRoutes.length || selectedRoute ? { routes: availableRoutes, selected: selectedRoute || null, syncedAt: routesSyncedAt } : null);
   const [syncingRoutes, setSyncingRoutes] = useState(false);
   const [routeError, setRouteError] = useState('');
-  const [selectingRoute, setSelectingRoute] = useState(false);
-  const busy = saving || clearing || syncingRoutes || selectingRoute || emailBusy || diagnosticBusy;
+  const [pendingRoute, setPendingRoute] = useState('');
+  const busy = saving || clearing || syncingRoutes || !!pendingRoute || emailBusy || diagnosticBusy;
   const [error, setError] = useState('');
   const lock = useRef(false);
   const clearData = async () => {
@@ -62,10 +62,15 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
   };
   const chooseRoute = async (route: string) => {
     if (!route || lock.current) return;
-    lock.current = true; setSelectingRoute(true); setRouteError('');
-    try { setRoutes(await invoke<RoutesView>('set_flight_route', { route })); await onRoutesChanged?.(); }
+    lock.current = true; setPendingRoute(route); setRouteError('');
+    try {
+      const saved = await invoke<RoutesView>('set_flight_route', { route });
+      setRoutes(saved);
+      if (saved.selected !== route) setRouteError('返回的默认航线与所选航线不一致，请重新同步航线。');
+      await onRoutesChanged?.();
+    }
     catch (reason) { setRouteError(`航线选择失败：${String(reason)}`); }
-    finally { lock.current = false; setSelectingRoute(false); }
+    finally { lock.current = false; setPendingRoute(''); }
   };
 
   useEffect(() => {
@@ -132,9 +137,10 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
           </div>
         </fieldset>
         <fieldset disabled={busy} className="settings-section settings-route-section"><legend>巡查航线</legend>
-          <p className="settings-help settings-route-intro">从司空泰州项目同步文件夹和航线；展开文件夹后选择航线，默认航线和风向规则均保留所属目录。</p>
-          <div className="settings-route-row"><label htmlFor="flight-route">默认航线<RouteSelect id="flight-route" label="默认航线" value={routes?.selected ?? ''} routes={routes?.routes ?? []} placeholder={routes?.routes.length ? '请选择航线' : '请先同步航线列表'} disabled={busy} onValueChange={route => void chooseRoute(route)} /></label><button type="button" className="icon-button settings-route-sync" aria-label={syncingRoutes ? '正在同步航线' : '同步司空航线'} title={syncingRoutes ? '正在同步航线' : '同步司空航线'} disabled={!flightReady || busy} onClick={() => void syncRoutes()}><RouteRefreshIcon spinning={syncingRoutes} /></button></div>
-          {routes?.selected && <p className="settings-help">已选：{routes.selected}{routes.syncedAt ? ` · 同步于 ${new Date(routes.syncedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}` : ''}</p>}
+          <p className="settings-help settings-route-intro">展开文件夹后选择航线。默认航线选中后立即保存，风向规则需点击下方“保存设置”。</p>
+          <div className="settings-route-row"><label htmlFor="flight-route">默认航线<RouteSelect id="flight-route" label="默认航线" value={pendingRoute || routes?.selected || ''} routes={routes?.routes ?? []} placeholder={routes?.routes.length ? '请选择航线' : '请先同步航线列表'} disabled={busy} onValueChange={route => void chooseRoute(route)} /></label><button type="button" className="icon-button settings-route-sync" aria-label={syncingRoutes ? '正在同步航线' : '同步司空航线'} title={syncingRoutes ? '正在同步航线' : '同步司空航线'} disabled={!flightReady || busy} onClick={() => void syncRoutes()}><RouteRefreshIcon spinning={syncingRoutes} /></button></div>
+          {routeError && <p className="notice warning settings-route-error" role="alert">{routeError}</p>}
+          {pendingRoute ? <p className="settings-help" role="status">正在保存默认航线…</p> : routes?.selected && <p className="settings-help" aria-live="polite">已保存默认航线：{routes.selected}{routes.syncedAt ? ` · 同步于 ${new Date(routes.syncedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}` : ''}</p>}
           <div className="wind-route-config">
             <p className="settings-help">风向规则（可选）优先于默认航线。按司空预报风向（风从哪里来）匹配八个方向，交界处归入顺时针一侧。未配置规则、该风向未配置航线，或预报风向缺测、过期、无效时，均使用默认航线。起飞前仍需通过天气复核。</p>
             {windRules.some(rule => !windDirectionForRule(rule)) && <p className="notice warning" role="status">存在旧版自定义角度规则，请重新选择中文风向后保存；保存前原规则保持不变。</p>}
@@ -152,11 +158,10 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
             {!windRules.length && <p className="settings-help">尚未配置风向规则，将直接使用默认航线。</p>}
             <button type="button" className="secondary-button wind-route-add" disabled={windRules.length >= 8} onClick={() => setWindRules(current => {
               const direction = windDirections.find(item => !current.some(rule => windDirectionForRule(rule)?.id === item.id));
-              return direction ? [...current, { startDegrees: direction.startDegrees, endDegrees: direction.endDegrees, route: routes?.routes[0]?.name ?? '' }] : current;
+              return direction ? [...current, { startDegrees: direction.startDegrees, endDegrees: direction.endDegrees, route: routes?.routes[0] ? routeSelection(routes.routes[0]) : '' }] : current;
             })}>＋ 添加风向规则</button>
           </div>
 
-          {routeError && <p className="notice warning settings-route-error" role="alert">{routeError}</p>}
         </fieldset>
         <fieldset disabled={busy} className="settings-section"><legend>禁飞时间（北京时间）</legend>
           <p className="settings-help no-fly-help">每天按这些时段执行，超标仅记录原因，不发起起飞；平台已有定时任务不受影响。包含开始时间，不包含结束时间；结束早于开始时跨午夜。</p>
@@ -168,7 +173,7 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
           {!periods.length && <p className="settings-help">未配置禁飞时间。</p>}
           <button type="button" className="secondary-button no-fly-add" disabled={periods.length >= 24} onClick={() => setPeriods(current => [...current, { start: '12:00', end: '13:00' }])}>＋ 添加时段</button>
         </fieldset>
-        <EmailSettingsSection ref={emailSection} key={emailResetKey} disabled={saving || clearing || syncingRoutes || selectingRoute || diagnosticBusy} onBusyChange={setEmailBusy} />
+        <EmailSettingsSection ref={emailSection} key={emailResetKey} disabled={saving || clearing || syncingRoutes || !!pendingRoute || diagnosticBusy} onBusyChange={setEmailBusy} />
         <DiagnosticReportSection disabled={busy} onBusyChange={setDiagnosticBusy} tabs={diagnosticTabs} version={diagnosticVersion} />
         <fieldset className="settings-section"><legend>AI 巡查分析</legend><div className="analysis-switches">{analyses.map(name => <div key={name} className="analysis-switch-row"><span>{name}巡查分析</span><button type="button" role="switch" aria-label={`${name}巡查分析`} aria-checked={name === '火点'} disabled className="settings-switch"><span /></button></div>)}</div></fieldset>
         <fieldset disabled={busy} className="settings-section"><legend>数据管理</legend>

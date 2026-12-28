@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { RequiredSetupDialog } from '../src/components/RequiredSetupDialog';
 import type { Readiness } from '../src/lib/workspace';
 
-const ipc = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: () => false }));
+const ipc = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn(() => false) }));
 vi.mock('@tauri-apps/api/core', () => ipc);
 let root: Root;
 const ready = (): Readiness => ({ pluginReady: true, pluginUpdateRequired: false, pluginMessage: '', minimumExtensionVersion: '0.6.0', checking: false, ready: true, started: true, sites: ['map', 'dji', 'sniff'].map(id => ({ id, state: 'ready', message: '', checkedAt: null, session: null, tabId: null, url: null })) });
@@ -13,6 +13,7 @@ const render = async (state: Readiness | null, update?: React.ReactNode) => {
   await act(async () => root.render(<RequiredSetupDialog environment={{ bridge: { connected: true, clients: 1, versions: ['0.5.0'], tabs: [], error: null }, state, busy: false, onCheck: vi.fn(), openSite: vi.fn() }} update={update} />));
 };
 beforeEach(() => {
+  ipc.isTauri.mockReturnValue(false);
   ipc.invoke.mockReset().mockResolvedValue(undefined);
   const { window } = parseHTML('<html><body><div id="root"></div></body></html>');
   window.HTMLElement.prototype.showModal = function () { this.setAttribute('open', ''); };
@@ -84,4 +85,17 @@ it('shows an actionable fallback when Chrome extension management cannot open', 
   await act(async () => row.querySelector('button')!.click());
   expect(row.querySelector('[role="alert"]')?.textContent).toContain('chrome://extensions');
   expect(row.querySelector('.required-plugin-instructions')).toBeNull();
+});
+
+it.each([
+  [true, '开发版', '浏览器桥接 · 开发版', 'lgallibgppbepolgogkfbebphjiiejkn'],
+  [false, '正式版', '浏览器桥接', 'knpgppgofegbnimjoahnifpmhgmgnicf'],
+] as const)('identifies the extension to reload for the current client (test environment %s)', async (testEnvironment, channel, name, id) => {
+  ipc.isTauri.mockReturnValue(true);
+  ipc.invoke.mockResolvedValue({ testEnvironment, path: '/fixture', platform: 'macos' });
+  await render({ ...ready(), pluginReady: false, pluginUpdateRequired: true });
+  const row = document.querySelector('.required-environment-list .health-row')!;
+  expect(row.querySelector('h4')?.textContent).toContain(channel);
+  expect(row.textContent).toContain('“' + name + '”');
+  expect(row.querySelector('code')?.textContent).toBe(id);
 });

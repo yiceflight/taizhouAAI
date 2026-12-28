@@ -303,3 +303,58 @@ it('saves folder-qualified wind rules', async () => {
   await submit();
   expect(ipc.invoke).toHaveBeenCalledWith('save_workspace_settings',{settings:expect.objectContaining({windRouteRules:[{startDegrees:337.5,endDegrees:22.5,route}]})});
 });
+
+it('keeps the route under the pointer mounted when focus moves to the dialog before click', async () => {
+  const routes = [
+    { routeId: 'old', name: '烟花航线', folderPath: [{ id: 'default', name: '默认文件夹' }] },
+    { routeId: 'new', name: '正南侧火点巡查航线', folderPath: [{ id: 'daily', name: '日常巡逻航线' }] },
+  ];
+  const selected = '日常巡逻航线 / 正南侧火点巡查航线';
+  const refresh = vi.fn(async () => {});
+  await act(async () => root.render(<SettingsDialog settings={defaultSettings} routes={routes}
+    selectedRoute="默认文件夹 / 烟花航线" onClose={onClose} onSaved={onSaved} onRoutesChanged={refresh} />));
+  const trigger = document.querySelector<HTMLButtonElement>('#flight-route')!;
+  await act(async () => trigger.click());
+  const item = document.querySelectorAll<HTMLButtonElement>('.route-tree-route')[1];
+  await act(async () => {
+    item.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
+    document.querySelector('dialog')!.dispatchEvent(new window.Event('focusin', { bubbles: true }));
+  });
+  expect(item.isConnected).toBe(true);
+  expect(ipc.invoke).not.toHaveBeenCalled();
+  ipc.invoke.mockResolvedValueOnce({ routes, selected });
+  await act(async () => item.click());
+  expect(ipc.invoke.mock.calls).toEqual([['set_flight_route', { route: selected }]]);
+  expect(trigger.textContent).toBe(selected);
+  expect(refresh).toHaveBeenCalledOnce();
+  await act(async () => trigger.click());
+  expect(document.querySelector('.route-tree-route[aria-selected="true"]')?.title).toBe(selected);
+  await act(async () => { document.querySelector('form')!.dispatchEvent(new window.Event('pointerdown', { bubbles: true })); });
+  expect(document.querySelector('[role="tree"]')).toBeNull();
+});
+
+it('shows the requested default immediately and restores the saved choice when the write fails', async () => {
+  const routes = [{ routeId: 'a', name: '航线甲' }, { routeId: 'b', name: '航线乙' }];
+  await act(async () => root.render(<SettingsDialog settings={defaultSettings} routes={routes} selectedRoute="航线甲" onClose={onClose} onSaved={onSaved} />));
+  const trigger = document.querySelector<HTMLButtonElement>('#flight-route')!;
+  let fail!: (reason: string) => void;
+  ipc.invoke.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  await act(async () => trigger.click());
+  await act(async () => document.querySelectorAll<HTMLButtonElement>('.route-tree-route')[1].click());
+  expect(trigger.textContent).toBe('航线乙');
+  expect(document.querySelector('.settings-route-section [role="status"]')?.textContent).toContain('正在保存');
+  await act(async () => fail('数据库繁忙'));
+  expect(trigger.textContent).toBe('航线甲');
+  expect(document.querySelector('.settings-route-row + [role="alert"]')?.textContent).toContain('数据库繁忙');
+  expect(trigger.disabled).toBe(false);
+});
+
+it('starts a new wind rule with the complete folder-qualified path', async () => {
+  const routes = [{ routeId: 'a', name: '航线甲', folderPath: [{ id: 'folder', name: '日常巡逻' }] }];
+  const selectedRoute = '日常巡逻 / 航线甲';
+  await act(async () => root.render(<SettingsDialog settings={defaultSettings} routes={routes} selectedRoute={selectedRoute} onClose={onClose} onSaved={onSaved} />));
+  await clickText('＋ 添加风向规则');
+  expect(document.querySelector('#wind-route-0')?.textContent).toBe(selectedRoute);
+  await submit();
+  expect(ipc.invoke.mock.calls[0][1].settings.windRouteRules[0].route).toBe(selectedRoute);
+});

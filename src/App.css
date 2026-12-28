@@ -482,6 +482,7 @@ h1 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 .task-legacy-details { display: none; }
 .task-actions { min-width: 170px; white-space: nowrap; }
 .task-action-list { display: grid; gap: 8px; justify-items: start; }
+.task-table td .task-email-note { margin: 0; max-width: 11em; white-space: normal; font-size: 12px; line-height: 1.45; }
 .task-action-links { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
 .task-action-link { padding: 0; border: 0; background: transparent; color: #286c4e; font-size: 12px; line-height: 1.4; text-decoration: underline; text-underline-offset: 2px; }
 .task-action-link:hover:enabled { color: #174f3b; }

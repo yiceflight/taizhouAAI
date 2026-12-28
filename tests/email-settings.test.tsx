@@ -107,6 +107,19 @@ it('edits recipients only for this send', async () => {
   });
   expect(ipc.invoke).not.toHaveBeenCalledWith('save_email_settings', expect.anything());
 });
+it('keeps invalid temporary recipients editable on blur and blocks sending until corrected', async () => {
+  await act(async () => root.render(<ReportEmailDialog reportId="report-1" onClose={() => {}} onSent={vi.fn()} />));
+  await inputDraft('invalid');
+  const input = document.querySelector<HTMLInputElement>('#report-recipient')!;
+  await act(async () => input.dispatchEvent(new window.Event('focusout', { bubbles: true })));
+  expect(input.value).toBe('invalid');
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('邮箱地址无效');
+  await submit();
+  expect(ipc.invoke.mock.calls.some(([cmd]) => cmd === 'send_flight_report_email')).toBe(false);
+  await inputDraft('corrected@example.com');
+  await submit();
+  expect(ipc.invoke).toHaveBeenCalledWith('send_flight_report_email', expect.objectContaining({ recipients: [...saved.recipients, 'corrected@example.com'] }));
+});
 it('requires recipients and links directly to settings', async () => {
   ipc.invoke.mockResolvedValue({ ...saved, recipients: [] });
   const openSettings = vi.fn();

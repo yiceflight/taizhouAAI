@@ -47,211 +47,141 @@ export async function airinsMap(job) {
     }
     throw new Error(message);
   }
-  if (visible(document.querySelector('.history-charts-expand'))) {
-    document.querySelector('button.charts-show-control-btn')?.click();
+  const firstVisible = selector => [...document.querySelectorAll(selector)].find(visible);
+  const busy = () => !!firstVisible('.rendering-mask,.el-loading-mask');
+  const mainMap = () => firstVisible('canvas.mapboxgl-canvas');
+  const title = () => [...document.querySelectorAll('.charts-box:not(.expand-charts) .top')]
+    .find(el => visible(el) && normal(el.querySelector('.sensor-select')?.textContent) === expected);
+  const selected = () => normal(firstVisible('.sensor-select-collection')?.textContent) === expected;
+  const pointCloud = () => firstVisible('.flex-center-layer-mode')?.textContent.includes('点云');
+  const preview = () => firstVisible('.image-preview-content img');
+  const dialogOpen = () => preview() || firstVisible('.image-preview-dialog');
+  async function closePreview() {
+    if (!dialogOpen()) return;
+    const close = firstVisible('.image-preview-dialog .cancel-button,.image-preview-close');
+    if (!close) throw new Error('无法关闭可飞地图导出预览');
+    close.click();
+    await wait(() => !dialogOpen(), '可飞地图旧预览未关闭', 12);
   }
-  const title = await wait(() => {
-    const matches = [...document.querySelectorAll('.charts-box:not(.expand-charts) .top')].filter(el =>
-      visible(el) && normal(el.querySelector('.sensor-select span')?.textContent) === 'PM2.5');
-    return matches.length === 1 && matches[0];
-  }, '未找到可飞左侧 PM2.5 参数卡');
-  const map = await wait(() => [...document.querySelectorAll('canvas.mapboxgl-canvas')]
-    .find(el => visible(el) && el.width > 0 && el.height > 0), '可飞地图画布未就绪');
-  const cardSelected = () => {
-    // Airins highlights the primary map's active card with #23374d.
-    const card = title.closest('.charts-box');
-    // The site's inline selection marker survives browser theme overrides.
-    const color = normal(card.style.backgroundColor || getComputedStyle(card).backgroundColor);
-    return visible(title) && (color === 'rgb(35,55,77)' || color === '#23374d')
-      && normal(title.querySelector('.sensor-select')?.textContent) === expected;
-  };
-  const mapMetric = () => normal([...document.querySelectorAll('.sensor-select-collection')].find(visible)?.textContent);
-  const isBusy = () => [...document.querySelectorAll('.rendering-mask,.el-loading-mask')].some(visible);
-  const pointCloud = () => [...document.querySelectorAll('.flex-center-layer-mode')].find(visible)?.textContent.includes('点云');
+
   function readLegend() {
-    const legend = [...document.querySelectorAll('.bar-line')].find(visible);
-    const bar = legend?.querySelector('.bar-line-item');
-    const gradient = bar && getComputedStyle(bar).backgroundImage;
-    const stops = [...(gradient || '').matchAll(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/g)];
+    const legend = firstVisible('.bar-line');
     const labels = [...(legend?.querySelectorAll('.value') || [])].map(el => el.textContent.trim());
-    if (stops.length < 2 || labels.length !== 2 || labels.some(value => !value || !Number.isFinite(Number(value)))
-      || Number(labels[1]) <= Number(labels[0])) return null;
-    // The platform CSS lists its discrete colors right-to-left (270deg).
-    const colors = stops.map(match => match.slice(1).map(Number));
+    if (labels.length !== 2 || labels.some(v => !v || !Number.isFinite(Number(v)))) return null;
+    const [low, high] = labels.map(Number);
+    if (high <= low) return null;
+    const bar = legend.querySelector('.bar-line-item');
+    const gradient = bar && getComputedStyle(bar).backgroundImage;
+    const colors = [...(gradient || '').matchAll(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/g)].map(m => m.slice(1).map(Number));
+    if (colors.length < 2) return null;
     if (/linear-gradient\((?:270deg|to left),/.test(gradient)) colors.reverse();
-    else if (!/linear-gradient\((?:90deg|to right),/.test(gradient)) return null;
-    return { colors, labels };
+    const last = colors.length - 1;
+    const bins = new Set(job.pm25Values.filter(v => Number.isFinite(v) && v >= 0)
+      .map(v => Math.max(0, Math.min(last, Math.floor((v - low) / (high - low) * last)))));
+    return { labels, colors: [...bins].map(i => colors[i]) };
   }
-  // Sample the same main map and optional independent overlay canvases that
-  // Airins composites for its preview. Avoid PNG encoding full-size WebGL
-  // canvases on each poll. Legend pixels are evidence of a painted layer;
-  // they are never used to crop or reconstruct the route.
+
+  // Check only for painted PM points. The exported PNG composites markers and
+  // antialiases the track differently, so exact pixel overlap is not meaningful.
   const probe = document.createElement('canvas');
-  const scale = Math.min(1, 640 / Math.max(map.width, map.height));
-  probe.width = Math.max(1, Math.round(map.width * scale));
-  probe.height = Math.max(1, Math.round(map.height * scale));
   const ctx = probe.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('无法核对可飞地图渲染');
-  ctx.imageSmoothingEnabled = false;
-  // Anti-aliasing and opacity blend point colors with the satellite imagery.
-  // Compare saturated hue bands, not the unblended RGB of a legend swatch.
-  function hueBand(r, g, b) {
-    const top = Math.max(r, g, b), spread = top - Math.min(r, g, b);
-    if (top < 130 || spread < 75) return -1;
-    const hue = top === r ? (g - b) / spread : top === g ? 2 + (b - r) / spread : 4 + (r - g) / spread;
-    return (Math.round(hue * 6) + 36) % 36;
-  }
-  const nearby = band => [(band + 35) % 36, band, (band + 1) % 36];
-  const swatchKey = (r, g, b) => ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-  // A satellite basemap may contain many brown roofs, fields and map icons
-  // with the same hue as a point color. Prefer connected painted samples
-  // that also match the legend's RGB, including routes crossing tile edges.
-  function connectedSwatches(candidates, pixels) {
-    const counts = new Map();
-    let size = 0;
-    const width = probe.width, minSpan = Math.max(8, Math.ceil(Math.min(width, probe.height) * 0.025));
-    for (const start of candidates) {
-      const component = [start];
-      candidates.delete(start);
-      let minX = width, maxX = 0, minY = probe.height, maxY = 0;
-      for (let j = 0; j < component.length; j++) {
-        const pos = component[j], x = pos % width, y = Math.floor(pos / width);
-        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
-        minY = Math.min(minY, y); maxY = Math.max(maxY, y);
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = Math.max(-1, -x); dx <= Math.min(1, width - 1 - x); dx++) {
-            const next = pos + dy * width + dx;
-            if (candidates.delete(next)) component.push(next);
-          }
-        }
-      }
-      if (component.length < minSpan || Math.max(maxX - minX, maxY - minY) + 1 < minSpan) continue;
-      for (const pos of component) {
-        const key = pixels.get(pos * 4);
-        counts.set(key, (counts.get(key) || 0) + 1);
-      }
-      size += component.length;
-    }
-    return { size, counts };
-  }
-  function readFrame(image, colors) {
-    ctx.clearRect(0, 0, probe.width, probe.height);
-    ctx.drawImage(image, 0, 0, probe.width, probe.height);
-    if (image === map) {
-      for (const overlay of map.parentElement.querySelectorAll('canvas.mapbox-overlay-canvas')) {
+  function paintedArea(image, legend) {
+    const w = image.naturalWidth || image.width, h = image.naturalHeight || image.height;
+    const scale = Math.min(1, 640 / Math.max(w, h));
+    probe.width = Math.max(1, Math.round(w * scale));
+    probe.height = Math.max(1, Math.round(h * scale));
+    const { width, height } = probe;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(image, 0, 0, width, height);
+    if (image === mainMap()) {
+      for (const overlay of image.parentElement.querySelectorAll('canvas.mapbox-overlay-canvas')) {
         if (!visible(overlay) || !overlay.width || !overlay.height) continue;
-        const box = map.getBoundingClientRect(), rect = overlay.getBoundingClientRect();
+        const box = image.getBoundingClientRect(), rect = overlay.getBoundingClientRect();
         if (!box.width || !box.height) continue;
         ctx.globalAlpha = Number(getComputedStyle(overlay).opacity || 1);
-        ctx.drawImage(overlay, (rect.left - box.left) * probe.width / box.width,
-          (rect.top - box.top) * probe.height / box.height, rect.width * probe.width / box.width, rect.height * probe.height / box.height);
+        ctx.drawImage(overlay, (rect.left - box.left) * width / box.width,
+          (rect.top - box.top) * height / box.height, rect.width * width / box.width, rect.height * height / box.height);
         ctx.globalAlpha = 1;
       }
     }
-    const keys = new Set(colors.flatMap(rgb => nearby(hueBand(...rgb))));
-    const swatches = new Set(colors.map(rgb => swatchKey(...rgb)));
-    const { data } = ctx.getImageData(0, 0, probe.width, probe.height);
-    const pixels = new Map(), counts = new Map(), candidates = new Set();
-    let hash = 2166136261;
+    const { data } = ctx.getImageData(0, 0, width, height);
+    let count = 0, left = width, right = 0, top = height, bottom = 0;
     for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] < 128) continue;
-      const key = hueBand(data[i], data[i + 1], data[i + 2]);
-      if (!keys.has(key)) continue;
-      pixels.set(i, key);
-      counts.set(key, (counts.get(key) || 0) + 1);
-      if (swatches.has(swatchKey(data[i], data[i + 1], data[i + 2]))) candidates.add(i / 4);
-      hash = Math.imul(hash ^ i, 16777619) ^ key;
+      if (data[i + 3] < 128 || Math.max(data[i], data[i + 1], data[i + 2]) < 150) continue;
+      if (!legend.colors.some(([r, g, b]) => Math.abs(r - data[i]) <= 45
+        && Math.abs(g - data[i + 1]) <= 45 && Math.abs(b - data[i + 2]) <= 45)) continue;
+      const x = (i / 4) % width, y = Math.floor(i / 4 / width);
+      left = Math.min(left, x); right = Math.max(right, x);
+      top = Math.min(top, y); bottom = Math.max(bottom, y);
+      count++;
     }
-    const minimum = Math.max(4, probe.width * probe.height * 0.0002);
-    if (pixels.size < minimum || pixels.size >= data.length / 4) return null;
-    const exact = connectedSwatches(candidates, pixels);
-    // Thin, translucent or antialiased tracks can lack exact swatches.
-    const track = exact.size >= minimum ? exact : { size: pixels.size, counts };
-    return { hash, pixels, track };
+    if (count < 4 || count === width * height) return null;
+    return { left: left / width, right: (right + 1) / width, top: top / height, bottom: (bottom + 1) / height };
   }
-  function verifyConcentrations(frame, legend) {
-    const [low, high] = legend.labels.map(Number);
-    const last = legend.colors.length - 1;
-    // Airins point-cloud LINE mode floors the normalized value to a discrete
-    // color stop and clamps concentrations outside the displayed range.
-    const expectedKeys = new Set();
-    for (const value of job.pm25Values) {
-      if (!Number.isFinite(value) || value < 0) continue;
-      const bin = Math.max(0, Math.min(last, Math.floor((value - low) / (high - low) * last)));
-      expectedKeys.add(hueBand(...legend.colors[bin]));
-    }
-    const supported = new Set([...expectedKeys].flatMap(nearby));
-    let matchingPixels = 0;
-    for (const [key, count] of frame.track.counts) {
-      if (supported.has(key)) matchingPixels += count;
-    }
-    // Some basemap symbols and blended edge pixels can share a legend color.
-    return { plausible: matchingPixels >= Math.max(4, frame.track.size * 0.75),
-      singleColor: expectedKeys.size === 1,
-      multipleSourceColors: [...expectedKeys].filter(band =>
-        nearby(band).some(key => (frame.track.counts.get(key) || 0) >= Math.max(4, frame.track.size * 0.01))).length > 1 };
+
+  await closePreview();
+  if (firstVisible('.history-charts-expand')) {
+    firstVisible('button.charts-show-control-btn')?.click();
+    await wait(() => !firstVisible('.history-charts-expand'), '可飞曲线面板未收起');
   }
-  function sameFrame(a, b) {
-    if (!a || !b) return false;
-    let shared = 0;
-    for (const [i, color] of a.pixels) if (b.pixels.get(i) === color) shared++;
-    // The preview additionally paints DOM markers. Allow limited occlusion.
-    return shared >= Math.max(a.pixels.size, b.pixels.size) * 0.9;
-  }
-  const oldLegend = readLegend();
-  const before = oldLegend && readFrame(map, oldLegend.colors);
-  const alreadySelected = cardSelected() && mapMetric() === expected;
-  title.click(); // Bubble to the left card, without locking a sample on its curve.
-  await wait(() => cardSelected() && mapMetric() === expected, '可飞左侧参数卡与主地图未同时选中 PM2.5 质量浓度');
-  const preview = () => [...document.querySelectorAll('.image-preview-content img')].find(visible);
-  async function closePreview() {
-    if (!preview() && ![...document.querySelectorAll('.image-preview-dialog')].some(visible)) return;
-    const close = [...document.querySelectorAll('.image-preview-dialog .cancel-button,.image-preview-close')].find(visible);
-    if (!close) throw new Error('无法关闭可飞地图导出预览');
-    close.click();
-    await wait(() => !preview(), '可飞地图旧预览未关闭', 8);
-  }
-  const ready = () => cardSelected() && mapMetric() === expected && pointCloud() && !isBusy();
   let lastError;
   for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt++) {
-    await closePreview();
-    let previous, stable = 0;
-    const paint = await wait(() => {
-      const legend = ready() && readLegend();
-      const frame = legend && readFrame(map, legend.colors);
-      const evidence = frame && verifyConcentrations(frame, legend);
-      const unchanged = before && frame && before.hash === frame.hash;
-      // A motionless old layer can outlive both the selected label and card.
-      // Equal pictures are legitimate when both channels have the same shade.
-      if (!evidence?.plausible || (unchanged && !evidence.singleColor && (!alreadySelected || !evidence.multipleSourceColors))) {
-        previous = undefined;
-        stable = 0;
-        return false;
-      }
-      stable = previous === frame.hash ? stable + 1 : 0;
-      previous = frame.hash;
-      return stable >= 5 && { frame, legend };
-    }, '未核实可飞 PM2.5 浓度点云已重新渲染，请检查图层后重试');
     try {
-      const button = [...document.querySelectorAll('button.image-preview-control')].find(visible);
-      if (!button || button.disabled) throw new Error('可飞图像导出按钮不可用');
+      // Vue can replace both the card and the canvas as the mission mounts.
+      // Only click the header (the curve would recenter the map). Retry a lost
+      // click after two idle seconds, leaving an already selected layer alone.
+      let idle = 0, unselected = 0, previousMap;
+      const { button, legend, area } = await wait(() => {
+        const map = mainMap(), header = title();
+        if (!map?.width || !map.height || !header || busy()) {
+          idle = 0;
+          return false;
+        }
+        if (!selected()) {
+          idle = 0;
+          if (unselected++ % 8 === 0) header.click();
+          return false;
+        }
+        unselected = 0;
+        const button = firstVisible('button.image-preview-control');
+        if (map !== previousMap) { idle = 0; previousMap = map; }
+        if (!pointCloud() || !button || button.disabled) {
+          idle = 0;
+          return false;
+        }
+        if (++idle < 6) return false;
+        const legend = readLegend();
+        const area = legend && paintedArea(map, legend);
+        return area && { button, legend, area };
+      }, '可飞 PM2.5 地图、点云图层或导出按钮未就绪');
       button.click();
+      let previousSource;
       const img = await wait(() => {
         const el = preview();
-        return el?.complete && el.naturalWidth > 0 && el;
-      }, '可飞导出图像未加载完成', 12);
+        if (busy() || !el?.complete || !el.naturalWidth || !el.naturalHeight) {
+          previousSource = undefined;
+          return false;
+        }
+        if (previousSource === el.src) return el;
+        previousSource = el.src;
+        return false;
+      }, '可飞导出图像未加载完成', 32);
       const { naturalWidth: width, naturalHeight: height, src: source } = img;
       if (!source.startsWith('data:image/png;base64,') || width < 200 || height < 200 || width * height > 20000000) {
         throw new Error('可飞导出图像格式或尺寸无效');
       }
-      const exportedFrame = readFrame(img, paint.legend.colors);
-      if (!ready() || !sameFrame(paint.frame, exportedFrame) || !verifyConcentrations(exportedFrame, paint.legend).plausible) {
-        throw new Error('可飞导出预览与当前 PM2.5 点云渲染不一致');
+      if (!selected() || !pointCloud()) throw new Error('可飞导出时地图已切换图层');
+      const exported = paintedArea(img, legend);
+      if (!exported) throw new Error('可飞导出预览尚未绘制本航次 PM2.5 点云');
+      if (exported.left > area.right || exported.right < area.left || exported.top > area.bottom || exported.bottom < area.top) {
+        throw new Error('可飞导出预览的点云位置与地图完全分离');
       }
       return { method: 'airins-pm25-card-export-v2', missionId: job.missionId, sourceChannel: 'ad_9', capturedAt: Date.now(),
         width, height, originalWidth: width, originalHeight: height, crop: { x: 0, y: 0, width, height },
-        paddingRatio: 0.1, legendLabels: paint.legend.labels, recoveryAttempt: attempt, originalDataUrl: source };
+        paddingRatio: 0.1, legendLabels: legend.labels, recoveryAttempt: attempt, originalDataUrl: source };
     } catch (error) {
+      if (!historyRouteMatches(location.href, job.missionId)) throw error;
       lastError = error;
     } finally {
       await closePreview();

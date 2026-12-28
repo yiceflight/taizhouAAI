@@ -1,52 +1,75 @@
 // Runs only in a report-owned HistoryCloud tab opened for one mission.
 // Use the site's rendered chart, never redraw samples or read application stores.
 export async function airinsChart(job) {
-  if (location.origin !== 'https://aai.airins.cn' || location.pathname !== '/sniff/HistoryCloud') throw new Error('可飞图表页面不匹配');
+  if (location.origin !== 'https://aai.airins.cn' || location.pathname.replace(/\/+$/, '') !== '/sniff/HistoryCloud') throw new Error('可飞图表页面不匹配');
   const visible = el => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
-  const normalize = text => text.replace(/₂/g, '2').replace(/₅/g, '5').replace(/\s/g, '');
+  const first = (selector, root = document) => [...root.querySelectorAll(selector)].find(visible);
+  const normalize = text => (text || '').normalize('NFKC').replace(/\s/g, '');
+  const busy = () => first('.rendering-mask,.el-loading-mask,.image-preview-dialog');
   const pause = () => new Promise(resolve => setTimeout(resolve, 250));
-  const wait = async read => {
-    for (let i = 0; i < 80; i++) { const result = read(); if (result) return result; await pause(); }
-    throw new Error('可飞 PM2.5 图表尚未加载完成');
-  };
-  if (job.phase === 'prepare') {
-    await wait(() => visible(document.querySelector('.history-charts canvas')));
-    if (!visible(document.querySelector('.history-charts-expand'))) {
-      const button = document.querySelector('button.charts-show-control-btn');
-      if (!visible(button)) throw new Error('未找到可飞曲线展开按钮');
-      button.click();
-    }
-    const selector = await wait(() => { const el = document.querySelector('.charts-expand-right .param-check'); return visible(el) && el; });
-    if (normalize(selector.textContent) !== 'PM2.5') {
-      selector.click();
-      const item = await wait(() => {
-        const menu = document.getElementById(selector.getAttribute('aria-controls'));
-        return [...(menu?.querySelectorAll('[role="menuitem"]') || [])].find(el => visible(el) && normalize(el.textContent) === 'PM2.5');
-      });
-      item.click();
-    }
-    await wait(() => normalize(selector.textContent) === 'PM2.5');
-    const dismiss = document.querySelector('.chart-keyboard-guide__dismiss');
-    if (visible(dismiss)) dismiss.click();
-    return { prepared: true };
+  // The expanded chart is mounted separately from the map's parameter cards.
+  // Vue can replace its selector and canvas as the selected channel changes.
+  function readPanel() {
+    const panel = first('.charts-expand-right');
+    const selector = panel && first('.param-check', panel);
+    const metric = normalize(selector?.textContent);
+    const unit = panel && first('.unit-check', panel);
+    const chart = panel && first('.history-charts-expand', panel);
+    let pending;
+    if (!panel) pending = '可飞曲线面板尚未展开';
+    else if (!metric || metric === 'N/A') pending = '可飞曲线参数尚未加载';
+    else if (metric !== 'PM2.5') pending = '可飞当前图表不是 PM2.5，当前参数为 ' + metric;
+    else if (!unit) pending = '可飞 PM2.5 曲线单位尚未加载';
+    else if (normalize(unit.textContent).replace(/[()]/g, '') !== 'μg/m3') pending = '可飞 PM2.5 曲线单位不匹配，当前为 ' + unit.textContent.trim();
+    else if (!chart || !first('canvas', chart)) pending = '可飞 PM2.5 曲线画布尚未加载';
+    return { panel, selector, metric, chart, pending };
   }
-  const panel = document.querySelector('.charts-expand-right');
-  const chart = panel?.querySelector('.history-charts-expand');
-  if (!visible(panel) || !visible(chart) || normalize(panel.querySelector('.param-check')?.textContent || '') !== 'PM2.5'
-      || !/[µμ]g\/m³/.test(panel.querySelector('.sensor-selector')?.textContent || '')) throw new Error('可飞当前图表不是 PM2.5 质量浓度曲线');
+  if (job.phase === 'prepare') {
+    let reason, nextClick = 0;
+    for (let tick = 0; tick < 80; tick++, await pause()) {
+      if (busy()) { reason = '可飞地图预览或加载遮罩尚未关闭'; continue; }
+      const { panel, selector, metric, pending } = readPanel();
+      reason = pending;
+      if (!panel) {
+        const toggle = first('button.charts-show-control-btn');
+        if (tick >= nextClick && toggle && !toggle.disabled && !toggle.matches('.active,.disabled-btn') && first('.history-charts canvas')) {
+          toggle.click();
+          nextClick = tick + 8;
+        }
+        continue;
+      }
+      const dismiss = first('.chart-keyboard-guide__dismiss');
+      if (dismiss) { dismiss.click(); reason = '可飞曲线操作提示尚未关闭'; continue; }
+      if (!pending) return { prepared: true };
+      if (!metric || metric === 'N/A' || metric === 'PM2.5') continue;
+      const menu = document.getElementById(selector.getAttribute('aria-controls')) || first('.extend-chart-sensor-dropdown');
+      const item = [...(menu?.querySelectorAll('[role="menuitem"]') || [])].find(el => visible(el) && normalize(el.textContent) === 'PM2.5');
+      if (item) {
+        item.click();
+        nextClick = tick + 8;
+      } else if (tick >= nextClick && selector.getAttribute('aria-expanded') !== 'true') {
+        selector.click();
+        nextClick = tick + 8;
+      }
+    }
+    throw new Error(reason);
+  }
+  const { panel, chart, pending } = readPanel();
+  if (pending) throw new Error(pending);
   const times = [...panel.querySelectorAll('.charts-info .time span')].map(el => Date.parse(el.textContent.trim().replace(' ', 'T') + '+08:00'));
-  const countRow = [...document.querySelectorAll('.task-info-item')].find(el => el.querySelector('.item-label')?.textContent.trim() === '数据量');
+  const countRow = [...(panel.closest('.charts-expand') || document).querySelectorAll('.task-info-item')].find(el => visible(el) && el.querySelector('.item-label')?.textContent.trim() === '数据量');
   const count = Number(countRow?.querySelector('.item-val')?.textContent.replace(/,/g, '').trim());
   const extrema = [...panel.querySelectorAll('.charts-info > span')].map(el => Number(el.textContent.trim()));
   if (times.length !== 2 || times[0] !== job.startTime || times[1] !== job.endTime || count !== job.pointCount
-      || extrema.length !== 2 || Math.abs(extrema[0] - job.maximum) > 0.11 || Math.abs(extrema[1] - job.minimum) > 0.11) {
+      || extrema.length !== 2 || !extrema.every(Number.isFinite) || Math.abs(extrema[0] - job.maximum) > 0.11 || Math.abs(extrema[1] - job.minimum) > 0.11) {
     throw new Error('可飞图表时段、点数或浓度与本航次原始采样不一致');
   }
-  if (document.fonts?.status === 'loading' || [...document.querySelectorAll('.el-loading-mask,.chart-keyboard-guide')].some(visible)) throw new Error('可飞图表仍在加载或被提示遮挡');
+  if (first('.chart-keyboard-guide')) throw new Error('可飞曲线操作提示尚未关闭');
+  if (document.fonts?.status === 'loading' || busy()) throw new Error('可飞图表仍在加载');
   const box = panel.getBoundingClientRect();
   if (box.width < 500 || box.height < 150 || box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) throw new Error('可飞曲线显示区域不完整，请放大浏览器窗口');
   const clip = {x: Math.floor(box.left + scrollX), y: Math.floor(box.top + scrollY), width: Math.floor(box.width), height: Math.floor(box.height), scale: 1};
-  const canvases = [...chart.querySelectorAll('canvas')];
+  const canvases = [...chart.querySelectorAll('canvas')].filter(visible);
   if (!canvases.length || canvases.some(c => !c.width || !c.height)) throw new Error('可飞曲线画布为空');
   const signature = JSON.stringify([clip, panel.textContent, count, ...canvases.map(c => c.toDataURL('image/png'))]);
   return {clip, signature};
@@ -71,13 +94,6 @@ export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () =
     const response = await command('Runtime.evaluate', {expression: `(${airinsChart.toString()})(${JSON.stringify({...expected, phase})})`, awaitPromise:true, returnByValue:true});
     if (response.exceptionDetails || !response.result?.value) throw new Error(response.exceptionDetails?.exception?.description || '可飞图表读取失败');
     return response.result.value;
-  };
-  const collapse = async () => {
-    const response = await command('Runtime.evaluate', {
-      expression: `(() => { const b = document.querySelector('button.charts-show-control-btn'); if (!b || !b.getClientRects().length) return false; b.click(); return true; })()`,
-      returnByValue: true,
-    });
-    return response?.result?.value === true;
   };
   // Chrome can suspend painting in a hidden tab. The platform's expanded
   // chart is only painted while the renderer is visible, so a background tab
@@ -104,35 +120,33 @@ export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () =
     if (old) await tabsCall(tabsApi.update(old.id, {active:true}));
   };
   await focus();
-  await command('Emulation.setFocusEmulationEnabled', {enabled:true});
+  let resized = false;
   try {
+    await command('Emulation.setFocusEmulationEnabled', {enabled:true});
     await inspect('prepare');
-    let plan, last, stable = 0, error, lastError, reopen = 0;
-    for (let i = 0; i < 24 && Date.now() < deadline; i++) {
+    let plan, last, stable = 0, lastError, reselected = false;
+    for (let i = 0; i < 48 && Date.now() < deadline; i++) {
       await new Promise(resolve => setTimeout(resolve, 250));
       try {
         const next = await inspect('inspect');
         stable = next.signature === last ? stable + 1 : 0;
         last = next.signature;
+        lastError = null;
         if (stable >= 2) { plan = next; break; }
       } catch (e) {
-        // The panel can be clipped by a small window. Collapse it once and
-        // let the platform reopen it at its own (scaled) size. Reopening is
-        // bounded so a slow PC is not spent reopening a panel that never fits.
-        if (/显示区域不完整|截图尺寸不符/.test(e?.message || '') && reopen < 2) {
-          reopen++;
-          await collapse().catch(() => {});
-          await inspect('prepare').catch(() => {});
+        lastError = e; last = null; stable = 0;
+        // The site's fixed-width sidebar can leave less than 500px for the
+        // curve. Resize only this disposable tab and let the chart reflow.
+        if (/显示区域不完整/.test(e.message) && !resized) {
+          resized = true;
+          await command('Emulation.setDeviceMetricsOverride', {width: 1600, height: 900, deviceScaleFactor: 1, mobile: false});
+        } else if (/面板尚未展开|当前参数为|操作提示/.test(e.message) && !reselected) {
+          reselected = true;
+          await inspect('prepare');
         }
-        error = e; lastError = e; stable = 0;
       }
     }
-    if (!plan) {
-      const smallWindow = /显示区域不完整|截图尺寸不符/.test(lastError?.message || '');
-      throw smallWindow
-        ? new Error('可飞曲线显示区域超出窗口，本机窗口过小；请最大化 Chrome 窗口后重试')
-        : lastError || error || new Error('可飞曲线尚未稳定');
-    }
+    if (!plan) throw lastError || new Error('可飞曲线尚未稳定');
     const {data} = await command('Page.captureScreenshot', {format:'png', fromSurface:true, captureBeyondViewport:true, clip:plan.clip});
     if (!data || data.length > 16000000) throw new Error('可飞曲线截图为空或超过12 MB');
     const header = Uint8Array.from(atob(data.slice(0,32)), c => c.charCodeAt(0));
@@ -143,7 +157,7 @@ export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () =
     if ((await inspect('inspect')).signature !== plan.signature) throw new Error('可飞曲线在截图期间发生变化');
     return {...expected, method:'airins-page-screenshot', sourceChannel:'ad_9', capturedAt:Date.now(), width, height, dataUrl:`data:image/png;base64,${data}`};
   } finally {
-    await collapse().catch(() => {});
+    if (resized) await command('Emulation.clearDeviceMetricsOverride', {}, true).catch(() => {});
     await command('Emulation.setFocusEmulationEnabled', {enabled:false}, true).catch(() => {});
     await restore();
   }

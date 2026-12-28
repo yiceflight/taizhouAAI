@@ -1,3 +1,5 @@
+import { withReadFocus } from './background-read.js';
+
 // Serialized into the report-owned media tab. Read only the displayed photo
 // and its annotation layers; never infer temperature from image colours.
 export async function djiPhotoPresentation(job) {
@@ -117,18 +119,47 @@ export async function djiPhotoPresentation(job) {
     if (!inside(area, {left: 0, top: 0, right: innerWidth, bottom: innerHeight})
         || painted.some(box => !inside(box, area))) throw new Error('标注画面未完整进入合成区域，请重试');
   }
-  const appearance = layers.flatMap(layer => [layer, ...layer.querySelectorAll('*')]).map(el => {
-    const style = getComputedStyle(el), box = el.getBoundingClientRect();
-    return [box.x, box.y, box.width, box.height, style.visibility, style.opacity, style.color,
-      style.fill, style.stroke, style.font, style.textShadow, style.transform];
+  const elements = layers.flatMap(layer => [layer, ...layer.querySelectorAll('*')]);
+  // Test points in original-image coordinates. Moving or scaling the entire
+  // viewer is harmless, moving a temperature point relative to the photo isn't.
+  const points = [...doodles.querySelectorAll('.point-icon'), ...hotspots].filter(visible).map(el => {
+    const box = (el.querySelector('svg,canvas') || el).getBoundingClientRect();
+    return [(box.left + box.width / 2 - rect.left) * density,
+      (box.top + box.height / 2 - rect.top) * job.height / rect.height];
   });
-  const signatureBytes = new TextEncoder().encode(JSON.stringify({
-    name: stem, image: img.currentSrc || img.src, clip, expected,
-    layers: layers.map(el => el.outerHTML), appearance,
-  }));
-  const signature = [...new Uint8Array(await crypto.subtle.digest('SHA-256', signatureBytes))]
-    .map(v => v.toString(16).padStart(2, '0')).join('');
-  if (job.signature && job.signature !== signature) throw new Error('司空照片或标注在保存期间发生变化，请重试');
+  if (job.points && (points.length !== job.points.length || points.some((point, i) =>
+    point.some((value, axis) => Math.abs(value - job.points[i][axis]) > 0.5)))) {
+    throw new Error('司空标注点在原图上的位置已改变，请核对后重试');
+  }
+  const appearance = elements.map(el => {
+    const style = getComputedStyle(el), box = el.getBoundingClientRect();
+    return [box.x, box.y, box.width, box.height, style.display, style.visibility, style.opacity, style.color,
+      style.fill, style.stroke, style.strokeWidth, style.background, style.font, style.textShadow, style.transform,
+      style.filter, style.clipPath, style.overflow, style.zIndex];
+  });
+  // Render bookkeeping (data-* and attribute order) can change on repaint.
+  // Keep the tree, text, SVG paths/references and computed visual properties.
+  const markup = elements.map(el => [el.tagName, el.children.length, el.textContent,
+    [...el.attributes].filter(a => !a.name.startsWith('data-')).map(a => [a.name, a.value]).sort()]);
+  const digest = async value => {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+      .map(v => v.toString(16).padStart(2, '0')).join('');
+  };
+  const [source, annotations, structure, layout] = await Promise.all([
+    digest([stem, img.currentSrc || img.src, job.width, job.height]),
+    digest([expected, annotationCount, labels, elements.filter(el => el.matches('path,polyline,polygon,use'))
+      .map(el => [el.tagName, el.getAttribute('d'), el.getAttribute('points'), el.getAttribute('href'), el.getAttribute('xlink:href')])]),
+    digest(markup), digest([clip, appearance]),
+  ]);
+  const identity = source + annotations;
+  const signature = identity + structure + layout;
+  if (job.identity && job.identity !== identity) {
+    throw new Error(job.identity.startsWith(source) ? '司空标注数量、文字或图形已改变，请核对后重试' : '司空预览照片来源已改变，请重新匹配');
+  }
+  if (job.signature && job.signature !== signature) {
+    return {unstable: true, identity, reason: job.signature.startsWith(identity + structure) ? '位置或样式' : '图层结构'};
+  }
   if (job.phase === 'prepare') {
     if (!/^[a-f0-9-]{36}$/.test(job.captureId)) throw new Error('照片合成任务编号无效');
     const saveStyle = el => {
@@ -167,15 +198,28 @@ export async function djiPhotoPresentation(job) {
         el.style.setProperty('overflow', 'visible', 'important');
       }
     }
-    const captured = await djiPhotoPresentation({...job, phase: 'capture-inspect', signature: null, captureGeometry: geometry});
+    const captured = await djiPhotoPresentation({...job, phase: 'capture-inspect', identity, points: job.points ?? points, signature: null, captureGeometry: geometry});
     return {...captured, sourceSignature: signature};
   }
-  return {method: 'dji-viewer-capture-v2', ...geometry, annotationCount, labels, clip, signature};
+  return {method: 'dji-viewer-capture-v2', ...geometry, annotationCount, labels, clip, points, identity, signature};
 }
 
 // Worker-side capture stays on the attached, report-owned tab. The source
 // JPEG remains untouched; the PNG is a separate presentation of the same photo.
 export async function captureDjiPresentation(api, tabId, job, plan, inspect, uuid = () => crypto.randomUUID(), timeoutMs = 15000, normalize = normalizeDjiCapture) {
+  return withReadFocus(api, tabId, async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const result = await captureAttempt(api, tabId, job, plan, inspect, uuid, timeoutMs, normalize, attempt > 0);
+      if (!result.unstable) return result;
+      if (!plan.identity || result.identity !== plan.identity) throw new Error('司空照片来源或标注内容发生变化，请重新核对照片');
+      if (attempt === 2 || job.expiresAt - Date.now() < 15000) {
+        throw new Error('司空照片标注' + result.reason + '持续变化，已停止合成。请保持预览不动后重试：' + job.name);
+      }
+    }
+  });
+}
+
+async function captureAttempt(api, tabId, job, plan, inspect, uuid, timeoutMs, normalize, retry) {
   const target = {tabId}, captureId = uuid();
   const command = async (method, params, timeout = timeoutMs) => {
     let timer;
@@ -191,14 +235,29 @@ export async function captureDjiPresentation(api, tabId, job, plan, inspect, uui
         width: plan.imageRect?.width ?? plan.width, height: plan.imageRect?.height ?? plan.height, phase, captureId, ...extra})})`,
       awaitPromise: true, returnByValue: true,
     }, phase === 'restore' ? Math.min(timeoutMs, 2000) : timeoutMs);
-    if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || '司空标注画面校验失败');
+    if (response.exceptionDetails) {
+      const message = response.exceptionDetails.exception?.description || '司空标注画面校验失败';
+      throw new Error(message.split('\n')[0].replace(/^Error:\s*/, '') + '（' + job.name + '）');
+    }
     return response.result?.value;
   };
-  const metadata = {method: plan.method, width: plan.width, height: plan.height,
-    imageRect: plan.imageRect, annotationCount: plan.annotationCount, labels: plan.labels, capturedAt: Date.now(), dataUrl: null};
   try {
-    await command('Emulation.setFocusEmulationEnabled', {enabled: true});
+    if (retry) {
+      // Re-measure only the current viewer after restoring the previous try.
+      // Never re-open the file or reuse a screenshot from an unstable attempt.
+      const identity = plan.identity;
+      for (let i = 0; i < 4; i++) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const fresh = await evaluate('inspect', {signature: null, identity});
+        if (!fresh || fresh.identity !== identity || fresh.method !== plan.method) throw new Error('司空照片或标注内容已改变，未保存图片');
+        if (i && fresh.signature !== plan.signature) return {unstable: true, identity, reason: '画面'};
+        plan = {...fresh, points: plan.points};
+      }
+    }
+    const metadata = {method: plan.method, width: plan.width, height: plan.height,
+      imageRect: plan.imageRect, annotationCount: plan.annotationCount, labels: plan.labels, capturedAt: Date.now(), dataUrl: null};
     const prepared = await evaluate(plan.annotationCount ? 'prepare' : 'inspect');
+    if (prepared?.unstable) return prepared;
     if (!prepared || (plan.annotationCount ? prepared.sourceSignature : prepared.signature) !== plan.signature
         || prepared.width !== plan.width || prepared.height !== plan.height) throw new Error('司空标注画面校验失败');
     if (plan.annotationCount) {
@@ -234,13 +293,13 @@ export async function captureDjiPresentation(api, tabId, job, plan, inspect, uui
       if (result.data.length > 48000000) throw new Error('标注合成图超过 36 MB，未退回无标注原图');
       const verified = await evaluate('capture-inspect', {signature: prepared.signature,
         captureGeometry: {width: prepared.width, height: prepared.height, imageRect: prepared.imageRect}});
+      if (verified?.unstable) return verified;
       if (!verified || verified.signature !== prepared.signature) throw new Error('司空标注画面在合成时发生变化');
       metadata.dataUrl = `data:image/png;base64,${result.data}`;
     }
     return metadata;
   } finally {
-    try { await evaluate('restore'); }
-    finally { await command('Emulation.setFocusEmulationEnabled', {enabled: false}, Math.min(timeoutMs, 2000)).catch(() => {}); }
+    await evaluate('restore');
   }
 }
 

@@ -18,7 +18,7 @@ import { PLAN_URL, PLAN_RECIPE, validatePlanJob, validateSubmitJob, findPlanEntr
 import { ENDPOINT } from "./bridge-config.js";
 import { REALTIME_URL, selectAirinsPm25 } from './airins-realtime.js';
 import { createDebuggerSession } from './debugger-session.js';
-import { evaluateBackgroundRead } from './background-read.js';
+import { evaluateBackgroundRead, withReadFocus } from './background-read.js';
 import { createTabJanitor, SWEEP_ALARM, SWEEP_MINUTES } from './tab-janitor.js';
 const djiWorkspace = createDjiWorkspace(chrome);
 const djiTabPurposes = createDjiTabPurposes(chrome.storage);
@@ -171,13 +171,23 @@ async function captureOnce(tabId, job) {
     const flight = job?.type?.startsWith('flight-');
     const photoJob = job?.type === 'flight-dji-image';
     const expression = job?.type === "dji-weather" ? `(${collectDjiWeather.toString()})()` : flight ? `(${(job.type.startsWith('flight-dji') ? djiReport : airinsReport).toString()})(${JSON.stringify(job)}, ${djiPhotoPresentation.toString()})` : null;
-    const response = await evaluateBackgroundRead(chrome.debugger, targetTabId, {
+    const readPage = () => evaluateBackgroundRead(chrome.debugger, targetTabId, {
       expression: (job?.type === "site-health" ? `Promise.race([(${checkSiteHealth.toString()})((${findJiangsuApi.toString()})), new Promise(resolve => setTimeout(() => resolve({url:location.href,state:"error",message:"验证超时，请检查网络后重试"}), 15000))])` : expression) || (job?.type === "jiangsu-hourly" ? `Promise.race([(${queryJiangsuHourly.toString()})(${JSON.stringify(job.startTime)}, ${JSON.stringify(job.endTime)}, (${findJiangsuApi.toString()})), new Promise((_, reject) => setTimeout(() => reject(new Error("江苏大气站查询超时")), 35000))])` : `(${pageSnapshot.toString()})()`), awaitPromise: true, returnByValue: !photoJob,
     }, job?.type === 'dji-weather' ? WEATHER_READ_TIMEOUT_MS : job?.type === 'site-health' ? 20000 : 80000);
-    if (photoJob) photoObjectId = response.result?.objectId;
-    const data = photoObjectId && !response.exceptionDetails
-      ? await callPhoto(function () { const {blob, ...metadata} = this; return metadata; })
-      : evaluationValue(response);
+    const data = photoJob ? await withReadFocus(chrome.debugger, targetTabId, async bounded => {
+      const response = await readPage();
+      photoObjectId = response.result?.objectId;
+      const photo = photoObjectId && !response.exceptionDetails
+        ? await bounded(() => callPhoto(function () { const {blob, ...metadata} = this; return metadata; }), 5000)
+        : evaluationValue(response);
+      if (!photo.capturePlan) throw new Error('未核对照片标注，未保存不完整图片');
+      if (!allowedUrl(photo.url) || (await readTarget()).url !== photo.url || new URL(photo.url).origin !== new URL(tab.url).origin) {
+        throw new Error('照片合成前页面发生跳转，请重试');
+      }
+      photo.presentation = await captureDjiPresentation(chrome.debugger, targetTabId, {name: job.name, expiresAt: job.expiresAt}, photo.capturePlan, djiPhotoPresentation);
+      delete photo.capturePlan;
+      return photo;
+    }) : evaluationValue(await readPage());
     const current = await readTarget();
     // The owned HistoryCloud tab drops its mission query once the route mounts.
     const samePage = airChartTab
@@ -204,9 +214,6 @@ async function captureOnce(tabId, job) {
         if (!airinsHistoryRouteMatches((await readTarget()).url, job.missionId)) throw new Error('可飞截图期间页面发生跳转');
       }
       if (photoJob) {
-        if (!data.capturePlan) throw new Error('未核对照片标注，未保存不完整图片');
-        data.presentation = await captureDjiPresentation(chrome.debugger, targetTabId, {name: job.name}, data.capturePlan, djiPhotoPresentation);
-        delete data.capturePlan;
         // Whole base64 triples let the client concatenate chunks without re-encoding.
         const chunkSize = 3 * 1024 * 1024;
         for (let offset = 0; offset < data.byteLength; offset += chunkSize) {

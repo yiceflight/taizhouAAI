@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { parseHTML } from 'linkedom';
+import { withReadFocus, evaluateBackgroundRead } from '../extension/src/background-read.js';
 import { djiPhotoPresentation, captureDjiPresentation, normalizeDjiCapture } from '../extension/src/dji-photo-presentation.js';
 
 const name = 'DJI_20261025171044_0005_T.jpeg';
@@ -110,8 +111,82 @@ async function captureFixture({screenshot=png(),fail=false,change=false,hang=fal
     }
     return {};
   }};
-  return {f, plan, calls, clips, run:()=>captureDjiPresentation(api,1,job,plan,djiPhotoPresentation,uuid,30,normalize)};
+  return {f, api, plan, calls, clips, run:()=>captureDjiPresentation(api,1,job,plan,djiPhotoPresentation,uuid,30,normalize)};
 }
+test('photo viewer stays focused from initial read through annotation capture and cleanup', async () => {
+  const c=await captureFixture();
+  await withReadFocus(c.api,1,async()=>{
+    await evaluateBackgroundRead(c.api,1,{expression:'true'});
+    await c.run();
+    assert.equal(c.calls.filter(m=>m==='Emulation.setFocusEmulationEnabled').length,1);
+  });
+  assert.equal(c.calls.filter(m=>m==='Emulation.setFocusEmulationEnabled').length,2);
+  assert.equal(c.calls.at(-1),'Emulation.setFocusEmulationEnabled');
+});
+test('nonvisual renderer attributes do not invalidate an unchanged thermal overlay', async () => {
+  const c=await captureFixture({screenshot:()=>{
+    c.f.document.querySelector('.doodle-list-container').setAttribute('data-render-pass','2');
+    return png();
+  }});
+  const result=await c.run();
+  assert.equal(c.clips.length,1);
+  assert.deepEqual([...result.labels],['最高温度: 76.7℃','最低温度: -2.5℃']);
+});
+test('one relayout discards the first screenshot and remeasures the same photo', async () => {
+  const c=await captureFixture({screenshot:()=>{
+    const text=c.f.document.querySelector('.text');
+    if(c.clips.length===1){ c.f.setBox(text,box(157,20,20,20)); return png()+'AAAA'; }
+    return png();
+  }});
+  const result=await c.run();
+  assert.equal(c.clips.length,2);
+  assert.equal(result.dataUrl,'data:image/png;base64,'+png());
+  assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+});
+test('persistent viewer motion stops after three captures without losing cleanup', async () => {
+  const c=await captureFixture({screenshot:()=>{
+    c.f.setBox(c.f.document.querySelector('.text'),box(120+c.clips.length,20,20,20));
+    return png();
+  }});
+  await assert.rejects(c.run(),/位置或样式持续变化/);
+  assert.equal(c.clips.length,3);
+  assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+});
+test('never accepts changed temperatures, moved or missing marks or a different photo during capture', async () => {
+  for(const [change,reason] of [
+    [f=>f.document.querySelector('.text').textContent='最高温度: 99℃', /标注数量、文字或图形/],
+    [f=>f.setBox(f.document.querySelector('.point-icon'),box(132,20,20,20)), /标注点在原图上的位置/],
+    [f=>f.document.querySelector('.wrapper').remove(), /标注数量/],
+    [f=>f.img.src='https://assets.example/replaced.jpeg', /照片来源/],
+    [f=>f.document.querySelector('.photo-name').textContent='other', /当前文件/],
+  ]) {
+    const c=await captureFixture({screenshot:()=>{change(c.f);return png();}});
+    await assert.rejects(c.run(),reason);
+    assert.equal(c.clips.length,1);
+    assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+  }
+});
+test('changed SVG marker reference is not a recoverable layout change', async () => {
+  const c=await captureFixture({configure:f=>{
+    const icon=f.document.querySelector('.point-icon');
+    icon.innerHTML='<svg><use href="#ai-point"/></svg>';
+    for(const el of icon.querySelectorAll('*')){el.getClientRects=()=>[{}];f.setBox(el,box(135,25,16,16));}
+  },screenshot:()=>{
+    c.f.document.querySelector('use').setAttribute('href','#other');
+    return png();
+  }});
+  await assert.rejects(c.run(),/文字或图形/);
+  assert.equal(c.clips.length,1);
+});
+test('near the job deadline an unstable screenshot is discarded without a retry', async () => {
+  const c=await captureFixture({screenshot:()=>{
+    c.f.setBox(c.f.document.querySelector('.text'),box(159,20,20,20));
+    return png();
+  }});
+  await assert.rejects(captureDjiPresentation(c.api,1,{...job,expiresAt:Date.now()+5000},c.plan,djiPhotoPresentation,uuid), /已停止合成/);
+  assert.equal(c.clips.length,1);
+  assert.equal(c.f.document.querySelectorAll('[data-taizhou-photo-capture]').length,0);
+});
 test('worker captures exact PNG and restores UI on success', async () => {
   const c=await captureFixture(), result=await c.run();
   assert.equal(result.dataUrl,`data:image/png;base64,${png()}`);

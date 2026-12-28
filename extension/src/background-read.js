@@ -3,6 +3,12 @@ const focusLeases = new WeakMap();
 // wrapper for plan preparation/submission or other side-effectful commands.
 // The watchdog lives in the extension worker, outside the hidden page's timers.
 export async function evaluateBackgroundRead(api, tabId, parameters, timeoutMs = 25000) {
+  return withReadFocus(api, tabId, bounded => bounded(() => api.sendCommand({tabId}, 'Runtime.evaluate', parameters), timeoutMs));
+}
+
+// A photo read spans several CDP commands. Keep the same focus lease across
+// inspection, screenshot and verification so the viewer never sees a blur.
+export async function withReadFocus(api, tabId, read) {
   const target = { tabId };
   const bounded = async (operation, ms) => {
     let timer;
@@ -26,7 +32,7 @@ export async function evaluateBackgroundRead(api, tabId, parameters, timeoutMs =
   try {
     // Emulate page visibility without activating the tab or focusing Chrome.
     await entry.transition;
-    return await bounded(() => api.sendCommand(target, 'Runtime.evaluate', parameters), timeoutMs);
+    return await read(bounded);
   } finally {
     // Also bound cleanup: a lost CDP response must not hold the serial queue.
     if (--entry.users === 0) {

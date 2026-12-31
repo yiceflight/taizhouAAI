@@ -29,12 +29,12 @@ export function validateSubmitJob(job) {
 
 // Read only the exact plan row in the fixed project. Missing or ambiguous rows
 // are observations of nothing, never evidence that a flight finished.
-export async function readFlightStatus(name, expectedUrl) {
+export async function readFlightStatus(name, expectedUrl, evidence = {}) {
   if (location.href !== expectedUrl) throw new Error('司空计划列表页面不匹配');
   if (!/^((?:钾离子超标巡查|PM2\.5超标巡查)-\d{8}-\d{2}|手动巡查-\d{8}-\d{2}-[a-f0-9]{8})$/.test(name)) throw new Error('巡飞计划名称无效');
   // FlightHub labels an active mission "任务执行 (3/9)". Keep the
   // bridge's canonical status so existing clients can reconcile it.
-  const states = ['待执行', '执行中', '任务执行', '已暂停', '已挂起', '部分执行', '执行成功', '执行失败', '执行终止'];
+  const states = ['待执行', '执行中', '任务执行', '已暂停', '已挂起', '部分执行', '执行成功', '执行失败', '执行终止', '已取消'];
   const visible = e => e.getClientRects().length > 0;
   const label = e => (e.innerText || e.textContent || '').replace(/\s+/g, '').trim();
   const all = selector => [...document.querySelectorAll(selector)].filter(visible);
@@ -77,21 +77,35 @@ export async function readFlightStatus(name, expectedUrl) {
     if (durationMs <= 0 || durationMs >= 86400000 || endTime > Date.now()) return null;
     return { startTime, endTime, durationMs, source: 'dji-plan', precision: 'minute' };
   };
+  let sawPlan = false;
   const read = () => {
-    const rows = [...document.querySelectorAll('tr,[role="row"]')].filter(visible).filter(row =>
+    const visibleRows = all('tr,[role="row"]');
+    if (visibleRows.some(row => label(row).includes(name))) evidence.sawPlan = sawPlan = true;
+    const rows = visibleRows.filter(row =>
       [...row.querySelectorAll('*')].some(e => visible(e) && !e.children.length && label(e) === name));
     if (rows.length > 1) throw new Error('同名司空计划不唯一');
     if (!rows.length) return null;
+    const key = rows[0].getAttribute?.('data-row-key');
+    if (key && /^[a-f0-9-]{36}$/.test(key)) {
+      if (evidence.taskId && evidence.taskId !== key) evidence.ambiguous = true;
+      evidence.taskId = key;
+    }
     // The finished list appends progress, e.g. "执行成功 (9/9)".
     const found = [...new Set(states.filter(state => [...rows[0].querySelectorAll('*')].some(e =>
       visible(e) && new RegExp(`^${state}(?:[（(]\\d+/\\d+[）)])?$`).test(label(e))))
       .map(state => state === '任务执行' ? '执行中' : state))];
+    if (found.length !== 1) evidence.ambiguous = true;
     return found.length === 1 ? { status: found[0], flightTime: found[0] === '执行成功' ? flightTime(rows[0]) : null } : null;
   };
   await wait(() => all('[role="tab"],button').some(el => ['未完成', '已结束', '已完成'].includes(label(el))));
   const observations = [];
+  // A null status alone also covers conflicts, unfamiliar states and loading
+  // failures. Only a positively identified result on both tabs counts as a miss.
+  const checked = new Set();
+  let complete = true;
   for (const tabName of ['未完成', '已结束', '已完成']) {
     const tabs = [...document.querySelectorAll('[role="tab"],button')].filter(visible).filter(e => label(e) === tabName);
+    if (tabs.length > 1) complete = false;
     if (tabs.length !== 1) continue;
     tabs[0].click();
     await wait();
@@ -125,6 +139,15 @@ export async function readFlightStatus(name, expectedUrl) {
       if (seen.has(sig)) throw new Error('司空状态翻页未生效，未能核查完整任务范围');
       seen.add(sig);
       const status = read();
+      const active = all('[role="tab"],button').filter(e => label(e) === tabName);
+      const selected = active.length === 1 && (active[0].getAttribute('aria-selected') === 'true'
+        || active[0].getAttribute('aria-pressed') === 'true' || active[0].closest('.active,[class*="-tab-active"]'));
+      const empty = all('[class*="empty-description"],[class*="table-placeholder"],tbody td,[class*="empty-text"]')
+        .some(e => /^(暂无数据|暂无任务|暂无计划|暂无相关数据|无数据|无匹配结果|Nodata)$/i.test(label(e)));
+      const populated = all('tbody tr,tr[role="row"]').some(row => row.querySelector('.plan-name-wrapper'));
+      if (!selected || empty === populated || (search && (!search.isConnected || search.value !== name))
+          || all('input').some(e => ['开始日期', '结束日期'].includes(e.placeholder) && e.value)
+          || all('[role="alert"],[role="dialog"],[role="alertdialog"],[class*="message-error"],[class*="result-error"]').length) complete = false;
       if (status) {
         if (found) throw new Error('同名司空计划不唯一');
         found = status;
@@ -134,11 +157,14 @@ export async function readFlightStatus(name, expectedUrl) {
       next.click(); await wait(() => signature() !== sig);
     }
     if (found) observations.push(found);
+    checked.add(tabName);
   }
   // A just-finished task can briefly remain in both tabs. Accept identical
   // receipts only; conflicting states or times still require another read.
   const unique = [...new Map(observations.map(value => [JSON.stringify(value), value])).values()];
-  return { url: location.href, name, status: unique.length === 1 ? unique[0].status : null, flightTime: unique.length === 1 ? unique[0].flightTime : null };
+  const checkedBothLists = complete && checked.has('未完成') && (checked.has('已结束') || checked.has('已完成'));
+  return { url: location.href, name, status: unique.length === 1 ? unique[0].status : null, flightTime: unique.length === 1 ? unique[0].flightTime : null,
+    checkedBothLists, planAbsent: checkedBothLists && !sawPlan && !observations.length };
 }
 
 // Read-only: FlightHub uses a prefixed Ant modal for weather blocking and other
@@ -288,11 +314,16 @@ export function planDraftGuard(expectedUrl, eventId, start = false) {
   return guard.valid && (!guard.form || guard.form.isConnected) ? guard : null;
 }
 
-// An explicit local cancel/finish can retire only our untouched draft. Check
+// Local cancellation or expiry can retire only our untouched draft. Check
 // and navigate in the same page turn so a replacement form cannot be lost.
-export function retirePlanDraft(expectedUrl, eventId, getGuard, readIssue) {
+export function retirePlanDraft(expectedUrl, eventId, getGuard, readIssue, expiredName) {
   const guard = getGuard(expectedUrl, eventId);
   if (!guard?.clicked || guard.handled || guard.operatorTouched !== false) return false;
+  if (expiredName !== undefined) {
+    if (location.href !== expectedUrl + '/create-plan' || guard.name !== expiredName) return false;
+    const names = document.querySelectorAll('input[placeholder="请输入计划名称"]');
+    if (names.length > 1 || (names[0]?.value && names[0].value !== expiredName && !/^新建计划\d*$/.test(names[0].value))) return false;
+  }
   if (location.href === expectedUrl && !guard.entered) {
     guard.valid = false;
     location.reload(); // Cancel an outstanding SPA transition after the entry click.
@@ -362,7 +393,7 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   const stepError = helpers.stepError || ((message, sent = false) => Object.assign(new Error(message), { sent }));
   // Declared here, not on the function object, so the call site only needs
   // the function itself after serialisation.
-  let clicked = false;
+  let clicked = false, clickedAt = null;
   // Every wait shares one budget inside a step. Splitting the slow FlightHub
   // page into steps keeps one sluggish panel from consuming the whole run: a
   // timeout now names the step instead of ending as an unexplained failure.
@@ -643,6 +674,7 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
   check();
   clicked = true;
   button.click();
+  clickedAt = Date.now();
   const receiptDeadline = Date.now() + 8000;
   while (Date.now() < receiptDeadline) {
     const issue = readSubmissionIssue(expectedUrl);
@@ -651,7 +683,7 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
       // The same name appears in both the active-device card and plan list.
       // Only the unique plan row is a receipt; a device card alone is not.
       const rows = all('tr,[role="row"]').filter(row => leaves(name, row).length > 0);
-      if (rows.length === 1) return { status: 'submitted', submitted: true, name, url: location.href, clicked: true };
+      if (rows.length === 1) return { status: 'submitted', submitted: true, name, url: location.href, clicked: true, clickedAt };
     }
     await new Promise(resolve => setTimeout(resolve, 200));
   }
@@ -662,6 +694,10 @@ export async function fillFlightPlan(recipe, name, expectedUrl, submit = false, 
     if (submit && helpers.receipt && !clicked && !error?.sent) {
       return { status: 'not_clicked', submitted: false, eventId: helpers.eventId, name,
         detail: String(error?.message || error).slice(0, 300) };
+    }
+    if (submit && helpers.receipt && clickedAt) {
+      return { status: 'click_unconfirmed', clickedAt, eventId: helpers.eventId, name,
+        detail: String(error?.message || error).slice(0, 500) };
     }
     if (error && typeof error === 'object' && !error.sent) error.sent = clicked;
     throw error;

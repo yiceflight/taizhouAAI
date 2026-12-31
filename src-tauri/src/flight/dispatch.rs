@@ -4,7 +4,7 @@ use super::*;
 use crate::settings::Settings;
 use chrono::NaiveDateTime;
 
-const MAX_AGE: Duration = Duration::hours(3);
+pub(super) const MAX_AGE: Duration = Duration::hours(3);
 const SUBMIT_WINDOW: Duration = Duration::seconds(100);
 
 pub(super) struct TriggerReading {
@@ -185,6 +185,7 @@ pub(super) fn claim_submission(
     }
     event.manual_confirmation = Some(false);
     event.status = "submitting".into();
+    event.submission_check = Some(submission_recovery::Check::claimed((at - Duration::hours(8)).and_utc().timestamp_millis()));
     save(&tx, event)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(deadline))

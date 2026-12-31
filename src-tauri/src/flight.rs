@@ -1,5 +1,7 @@
 pub(crate) mod hourly_log;
 mod dispatch;
+mod draft_recovery;
+mod submission_recovery;
 pub(crate) use dispatch::authorize_dispatch;
 use dispatch::{claim_submission, fresh_readings, latest_trigger, TriggerReading};
 
@@ -82,6 +84,10 @@ pub struct Event {
     status_check_error: Option<String>,
     #[serde(default)]
     status_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_absent_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission_check: Option<submission_recovery::Check>,
     #[serde(default)]
     weather_override_confirmed_at: Option<i64>,
     #[serde(default)]
@@ -601,12 +607,14 @@ fn recover(db: &Connection) -> Result<(), String> {
                 event.status = "failed".into();
                 event.error = Some("客户端中断，未发送起飞请求；请核查原计划。".into());
             }
+            "uncertain" | "submitted" if event.submission_check.is_none() => {}
             "submitting" => {
                 event.status = "uncertain".into();
                 event.error = Some("提交期间客户端中断，请到司空核查，勿重复起飞。".into());
             }
             _ => return Ok(()),
         }
+        submission_recovery::initialize(&mut event, chrono::Utc::now().timestamp_millis());
         event.launch_at = None;
         save(db, &event)?;
     }
@@ -679,6 +687,8 @@ fn new_event(time: String, potassium: Option<f64>, preview: bool) -> Event {
         retried_event_id: None,
         status_check_error: None,
         status_checked_at: None,
+        draft_absent_at: None,
+        submission_check: None,
         weather_override_confirmed_at: None,
         weather_checks: Vec::new(),
         resolved_at: None,
@@ -1050,6 +1060,11 @@ fn apply_submission_result(
     if event.id != id || event.name != name || event.status != "submitting" {
         return Ok(());
     }
+    if let Ok(data) = &result {
+        if data["name"] == name && data["clicked"] == true && data["status"] == "submitted" {
+            submission_recovery::evidence(&mut event, data, chrono::Utc::now().timestamp_millis());
+        }
+    }
     // On an ambiguous timeout the renderer may still be running. Its absolute
     // deadline remains in effect across disconnects and restarts.
     match result {
@@ -1086,6 +1101,7 @@ fn apply_submission_result(
             event.error = Some(format!("{error} 请到司空核查；不会自动重试。"));
         }
     }
+    submission_recovery::initialize(&mut event, chrono::Utc::now().timestamp_millis());
     save(db, &event)
 }
 fn prevent_restricted_launch(app: &tauri::AppHandle, event: &mut Event) -> Result<bool, String> {
@@ -1124,7 +1140,10 @@ pub async fn after_sync(app: &tauri::AppHandle) -> Result<(), String> {
     }
     let state = app.state::<Flight>();
     let _gate = state.gate.lock().unwrap();
-    let event = observe_with_weather(&mut database(app)?, now(), None)?;
+    let mut db = database(app)?;
+    let event = observe_with_weather(&mut db, now(), None)?;
+    let waiting_hour = setting(&db, "flight_waiting_hour")?.filter(|hour| !hour.is_empty());
+    let blocker = if waiting_hour.is_some() { current(&db)?.filter(|e| !terminal(e)) } else { None };
     crate::runtime_log::record(
         app,
         "info",
@@ -1132,10 +1151,19 @@ pub async fn after_sync(app: &tauri::AppHandle) -> Result<(), String> {
         "flight.evaluated",
         if event.is_some() {
             "巡查触发评估产生任务"
+        } else if blocker.is_some() {
+            "超标巡查正在等待上一任务结束"
         } else {
             "巡查触发评估完成，本轮未产生新任务"
         },
-        serde_json::json!({"event":event.as_ref().map(|e| serde_json::json!({"id":e.id,"name":e.name,"status":e.status,"observedAt":e.observed_at,"sourceHour":e.source_hour,"potassium":e.potassium,"pm25":e.pm25,"route":e.route,"error":e.error})),"note":"未产生新任务可能由阈值、数据时效、已有任务或运行设置决定"}),
+        serde_json::json!({
+            "event": event.as_ref().map(|e| serde_json::json!({"id":e.id,"name":e.name,"status":e.status,"observedAt":e.observed_at,"sourceHour":e.source_hour,"potassium":e.potassium,"pm25":e.pm25,"route":e.route,"error":e.error})),
+            "waitingHour": waiting_hour,
+            "blockingEvent": blocker.map(|e| serde_json::json!({
+                "id": e.id, "name": e.name, "status": e.status, "draftPhase": e.draft_phase,
+                "error": e.error, "statusCheckError": e.status_check_error,
+            })),
+        }),
     );
     Ok(())
 }
@@ -1240,6 +1268,7 @@ fn apply_preparation_receipt(event: &mut Event, result: Result<serde_json::Value
         } else {
             event.status = "uncertain".into();
             event.retry_at = None;
+            submission_recovery::initialize(event, at);
             event.error = Some("已收到提交迹象，请到司空核查原任务。".into());
         }
         return false;
@@ -1552,6 +1581,7 @@ fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Res
     }
     event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
     event.status_check_error = None;
+    event.draft_absent_at = None;
     match status {
         "执行中" => {
             event.status = "flying".into();
@@ -1564,8 +1594,10 @@ fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Res
         "执行成功" => {
             event.status = "completed".into();
             event.error = None;
+            // Preserve the terminal summary until the next event replaces it.
+            if event.submission_check.is_some() { archive(&tx, &event)?; }
         }
-        "执行失败" | "执行终止" => {
+        "执行失败" | "执行终止" | "已取消" => {
             archive_platform_outcome(&tx, &mut event, status, None)?;
             return tx.commit().map_err(|e| e.to_string());
         }
@@ -1584,12 +1616,13 @@ fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Res
         }
         _ => return Ok(()),
     }
+    submission_recovery::initialize(&mut event, chrono::Utc::now().timestamp_millis());
     save(&tx, &event)?;
     tx.commit().map_err(|e| e.to_string())
 }
 // Called in the same transaction that matches the receipt to the current task.
 fn archive_platform_outcome(db: &Connection, event: &mut Event, status: &str, reason: Option<&str>) -> Result<(), String> {
-    event.status = if status == "执行成功" { "completed" } else { "flight_error" }.into();
+    event.status = match status { "执行成功" => "completed", "已取消" => "canceled", _ => "flight_error" }.into();
     event.error = if status == "执行成功" { None } else {
         Some(format!("司空任务已结束：{status}{}",
             reason.filter(|s| !s.trim().is_empty()).map(|s| format!("；{s}")).unwrap_or_default()))
@@ -1609,6 +1642,7 @@ pub(crate) fn reconcile_ended_tasks(db: &Connection, tasks: &[crate::flight_repo
     let matches: Vec<_> = tasks.iter().filter(|task| task.mission.mission_name == event.name).collect();
     if matches.len() != 1 { return Ok(()); }
     let task = matches[0];
+    if event.submission_check.is_some() && !submission_recovery::matches_task(&event, task, chrono::Utc::now().timestamp_millis()) { return Ok(()); }
     if !matches!(task.status.as_str(), "执行成功" | "部分执行" | "执行失败" | "执行终止") {
         return Ok(());
     }
@@ -1620,6 +1654,14 @@ pub(crate) fn reconcile_ended_tasks(db: &Connection, tasks: &[crate::flight_repo
     } else if task.mission.start_time <= 0 || task.mission.end_time <= task.mission.start_time
         || task.mission.end_time > chrono::Utc::now().timestamp_millis() {
         return Ok(());
+    }
+    if let Some(check) = &mut event.submission_check {
+        check.task_id = task.task_id.clone();
+        let (start_time, end_time) = (task.mission.start_time, task.mission.end_time);
+        if task.status == "执行成功" && start_time % 60000 == 0 && end_time % 60000 == 0 {
+            event.flight_time = Some(FlightTime { start_time, end_time, duration_ms: end_time - start_time,
+                source: "dji-plan".into(), precision: "minute".into() });
+        }
     }
     event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
     event.status_check_error = None;
@@ -1720,6 +1762,7 @@ fn record_check_error(db: &Connection, id: &str, name: &str, message: &str) -> R
         return Ok(());
     }
     event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
+    event.draft_absent_at = None;
     if matches!(event.status.as_str(), "review_pending" | "ready" | "uncertain") && is_confirmed_weather_block(message)
     {
         return record_weather_block(db, &mut event, message);
@@ -1750,7 +1793,7 @@ fn watch_target(db: &Connection, expected_id: Option<&str>, at: chrono::DateTime
     };
     let enrich = |event: &Event| needs_flight_time(event, now_ms) && from_today(event);
     if let Some(event) = current {
-        let partial = event.status == "flight_error"
+        let partial = event.submission_check.is_none() && event.status == "flight_error"
             && event.error.as_deref() == Some("司空显示任务部分执行，请核查飞行记录。");
         if (trackable(&event) && (!partial || from_today(&event))) || enrich(&event) {
             return Ok(Some(event));
@@ -1782,15 +1825,38 @@ async fn watch(app: &tauri::AppHandle, expected_id: Option<&str>) -> Result<(), 
         let Ok(guard) = lock.try_lock_owned() else { return Ok(()); };
         guard
     };
+    // A queued refresh must use the latest state and history cursor. Never
+    // run a stale draft check after the previous reader found a submission.
+    let event = if event.status == "completed" { event } else {
+        let Some(latest) = current(&database(app)?)?.filter(|e| e.id == event.id && e.name == event.name && trackable(e)) else { return Ok(()); };
+        latest
+    };
+    let expired_draft = event.status == "review_pending" && draft_recovery::eligible(&database(app)?, &event, now())?;
     let result = app
         .state::<Bridge>()
-        .flight_status(&event.id, &event.name)
+        .flight_status(&event.id, &event.name, expired_draft, submission_recovery::lookup_page(&event),
+            submission_recovery::age(&event, chrono::Utc::now().timestamp_millis()) >= 1_800_000)
         .await;
     let _gate = state.gate.lock().unwrap();
     let db = database(app)?;
+    if submission_recovery::enabled(&event) {
+        if let Ok(data) = &result {
+            if let Err(message) = submission_recovery::verify(&db, event.clone(), data) {
+                record_check_error(&db, &event.id, &event.name, &message)?;
+                return Err(message);
+            }
+            if current(&db)?.is_none() {
+                crate::runtime_log::record(app, "info", "flight", "flight.submission_reconciled",
+                    "已核实司空任务结束，保留原小时提交记录并恢复调度",
+                    serde_json::json!({"eventId":event.id,"name":event.name,"taskId":data["endedTask"]["taskId"],"outcome":data["endedTask"]["status"]}));
+                return Ok(());
+            }
+        }
+    }
     if result.as_ref().is_ok_and(|data| is_draft_wait(data, &event)) {
         if let Some(mut latest) = current(&db)?.filter(|e| e.id == event.id && trackable(e)) {
             latest.status_check_error = None;
+            latest.draft_absent_at = None;
             latest.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
             save(&db, &latest)?;
         }
@@ -1817,12 +1883,20 @@ async fn watch(app: &tauri::AppHandle, expected_id: Option<&str>) -> Result<(), 
                         | "部分执行"
                         | "执行失败"
                         | "执行终止"
+                        | "已取消"
                         | "待执行"
                 )
             }) {
                 apply_observation(&db, &event.id, &event.name, status)?;
                 if status == "执行成功" {
                     apply_flight_time(&db, &event.id, &event.name, &result)?;
+                }
+                Ok(())
+            } else if expired_draft && draft_recovery::verified_absence(&result, &event) {
+                if draft_recovery::record_absence(&db, &event, now())? {
+                    crate::runtime_log::record(app, "info", "flight", "flight.draft_archived",
+                        "过期自动草稿未提交，司空两次核查均未找到原计划，已结束本地处理",
+                        serde_json::json!({"eventId":event.id,"name":event.name,"sourceHour":event.source_hour}));
                 }
                 Ok(())
             } else {
@@ -1861,6 +1935,7 @@ pub async fn refresh_flight_status(app: tauri::AppHandle, event_id: String) -> R
     watch(&app, Some(&event_id)).await
 }
 pub fn start(app: tauri::AppHandle) {
+    submission_recovery::start_alerts(app.clone());
     let scheduler = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut last_error = None;
@@ -1886,7 +1961,12 @@ pub fn start(app: tauri::AppHandle) {
     });
     tauri::async_runtime::spawn(async move {
         let last_error = Arc::new(Mutex::new(None));
+        let mut cadence = submission_recovery::Cadence::default();
         loop {
+            if !cadence.due(&app) {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
             let app = app.clone();
             let previous = last_error.clone();
             tauri::async_runtime::spawn(async move {
@@ -1907,7 +1987,7 @@ pub fn start(app: tauri::AppHandle) {
                 );
                 *stored = error;
             });
-            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     });
 }
@@ -2860,6 +2940,39 @@ mod tests {
         let next = observe(&mut db, at, true).unwrap().unwrap();
         assert_eq!(next.source_hour.as_deref(), Some(hour));
         assert!(observe(&mut db, at, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn previous_day_draft_review_blocks_pm25_until_resolved_then_rechecks_freshness() {
+        for expired in [false, true] {
+            let mut db = db();
+            configure(&db, 1.0, 1, false);
+            let previous = "2026-12-30 11:00:00";
+            let hour = "2026-12-31 14:00:00";
+            reading(&db, previous, Some(2.0));
+            let mut old = observe(&mut db, parse(previous).unwrap(), true).unwrap().unwrap();
+            require_draft_review(&mut old, "无法确认原事件是否已打开草稿".into());
+            save(&db, &old).unwrap();
+            record_check_error(&db, &old.id, &old.name, "司空工作页正被占用").unwrap();
+            reading_pm25(&db, hour, Some(80.0));
+            let at = parse(hour).unwrap() + Duration::minutes(97);
+            assert!(observe(&mut db, at, true).unwrap().is_none());
+            assert_eq!(setting(&db, "flight_waiting_hour").unwrap().as_deref(), Some(hour));
+            handle_unmatched_status(&db, &old.id, &old.name).unwrap();
+            assert!(observe(&mut db, at, true).unwrap().is_none());
+            assert_eq!(current(&db).unwrap().unwrap().id, old.id);
+            close_reviewed(&db, &old.id, "review_pending", true).unwrap();
+            let resumed = if expired { at + Duration::hours(2) } else { at };
+            let next = observe(&mut db, resumed, true).unwrap();
+            if expired {
+                assert!(next.is_none());
+            } else {
+                let next = next.unwrap();
+                assert_eq!(next.name, "PM2.5超标巡查-20261231-14");
+                assert_eq!(next.status, "countdown");
+            }
+            assert!(observe(&mut db, resumed, true).unwrap().is_none());
+        }
     }
 
     #[test]

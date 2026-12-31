@@ -371,3 +371,192 @@ fn a_new_normal_hour_during_workspace_contention_blocks_a_queued_submission() {
     assert!(setting(&db, "flight_click_until").unwrap().is_none());
     assert!(submitted_for_hour(&db, h).unwrap());
 }
+
+fn pending_draft(db: &mut Connection, hour: &str) -> Event {
+    reading(db, hour, Some(2.0));
+    let mut event = observe(db, parse(hour).unwrap(), true).unwrap().unwrap();
+    require_draft_review(&mut event, "无法确认原事件是否已打开草稿".into());
+    save(db, &event).unwrap();
+    event
+}
+
+#[test]
+fn unattended_month_recovers_expired_drafts_without_replaying_or_losing_waiting_hours() {
+    let mut db = db();
+    let start = parse("2026-12-30 11:00:00").unwrap();
+    let mut event = pending_draft(&mut db, "2026-12-30 11:00:00");
+    for day in 1..=31 {
+        let time = start + Duration::days(day) + Duration::hours(3);
+        let hour = time.format("%Y-%m-%d %H:00:00").to_string();
+        let at = time + Duration::minutes(97);
+        reading_pm25(&db, &hour, Some(80.0));
+        assert!(observe(&mut db, at, true).unwrap().is_none());
+        assert_eq!(
+            setting(&db, "flight_waiting_hour").unwrap(),
+            Some(hour.clone())
+        );
+        assert!(!draft_recovery::record_absence(&db, &event, at).unwrap());
+        recover(&db).unwrap();
+        assert!(draft_recovery::record_absence(&db, &event, at + Duration::minutes(2)).unwrap());
+        assert!(draft_workspace_releasable(&db, &event.id).unwrap());
+        let archive: Event = serde_json::from_str(
+            &setting(&db, &format!("flight_history:{}", event.id))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(archive.status, "review_pending");
+        assert!(archive.resolved_at.is_some());
+        assert!(archive
+            .error
+            .unwrap()
+            .contains("无法确认原事件是否已打开草稿"));
+        assert!(auto_handled_for_hour(&db, &event.observed_at).unwrap());
+        let resumed = at + Duration::minutes(2);
+        let mut next = observe(&mut db, resumed, true).unwrap().unwrap();
+        assert_eq!(next.status, "countdown");
+        assert_eq!(next.source_hour.as_ref(), Some(&hour));
+        assert!(next.name.starts_with("PM2.5超标巡查-"));
+        assert!(!draft_recovery::record_absence(&db, &event, resumed).unwrap());
+        assert!(observe(&mut db, resumed, true).unwrap().is_none());
+        assert!(!submitted_for_hour(&db, &hour).unwrap());
+        require_draft_review(&mut next, event.error.clone().unwrap());
+        save(&db, &next).unwrap();
+        event = next;
+    }
+}
+
+#[test]
+fn absence_requires_two_recent_complete_checks_and_a_current_unclaimed_automatic_event() {
+    let mut db = db();
+    let hour = "2026-12-30 11:00:00";
+    let event = pending_draft(&mut db, hour);
+    let at = parse(hour).unwrap() + Duration::hours(3);
+    let check = |t| draft_recovery::record_absence(&db, &event, t).unwrap();
+    assert!(!check(at - Duration::seconds(1)));
+    assert!(current(&db).unwrap().unwrap().draft_absent_at.is_none());
+    assert!(!check(at));
+    assert!(!check(at + Duration::seconds(59)));
+    assert!(!check(at + Duration::minutes(11)));
+    record_check_error(&db, &event.id, &event.name, "网络中断").unwrap();
+    assert!(!check(at + Duration::minutes(13)));
+    handle_unmatched_status(&db, &event.id, &event.name).unwrap();
+    assert!(!check(at + Duration::minutes(15)));
+    put(&db, &format!("flight_submission:{hour}"), &event.id).unwrap();
+    assert!(!check(at + Duration::minutes(17)));
+    assert_eq!(current(&db).unwrap().unwrap().id, event.id);
+}
+
+#[test]
+fn absence_cannot_override_a_platform_receipt_or_a_non_automatic_draft() {
+    let mut db = db();
+    let hour = "2026-12-30 11:00:00";
+    let event = pending_draft(&mut db, hour);
+    let at = parse(hour).unwrap() + Duration::hours(4);
+    for status in [
+        "submitting",
+        "uncertain",
+        "submitted",
+        "flying",
+        "paused",
+        "flight_error",
+        "ready",
+    ] {
+        let mut other = event.clone();
+        other.status = status.into();
+        assert!(!draft_recovery::eligible(&db, &other, at).unwrap());
+    }
+    for source in ["manual", "preview"] {
+        let mut other = event.clone();
+        other.source = source.into();
+        assert!(!draft_recovery::eligible(&db, &other, at).unwrap());
+    }
+    let data = serde_json::json!({"eventId":event.id,"url":PLAN_URL,"name":event.name,"status":null,
+        "checkedBothLists":true,"noSubmissionClaim":true,"planAbsent":true});
+    assert!(draft_recovery::verified_absence(&data, &event));
+    for key in [
+        "eventId",
+        "url",
+        "name",
+        "status",
+        "checkedBothLists",
+        "noSubmissionClaim",
+        "planAbsent",
+    ] {
+        let mut invalid = data.clone();
+        invalid.as_object_mut().unwrap().remove(key);
+        assert!(!draft_recovery::verified_absence(&invalid, &event));
+    }
+    assert!(!draft_recovery::record_absence(&db, &event, at).unwrap());
+    apply_observation(&db, &event.id, &event.name, "待执行").unwrap();
+    assert!(!draft_recovery::record_absence(&db, &event, at + Duration::minutes(2)).unwrap());
+    assert_eq!(current(&db).unwrap().unwrap().status, "submitted");
+}
+
+#[test]
+fn lost_receipt_restarts_reconcile_and_resume_only_the_fresh_waiting_hour() {
+    for outcome in ["执行成功", "执行失败", "执行终止", "部分执行", "已取消"] {
+        for pm in [true, false] {
+            let mut db = db();
+            let h = "2025-10-20 11:00:00";
+            let next = "2025-10-20 12:00:00";
+            let at = parse(h).unwrap();
+            reading(&db, h, Some(2.));
+            let first = observe(&mut db, at, true).unwrap().unwrap();
+            let mut e = claim_due(&db, first.launch_at.unwrap(), 0)
+                .unwrap()
+                .unwrap();
+            let submitted = at + Duration::minutes(6);
+            claim_submission(&db, &mut e, submitted).unwrap().unwrap();
+            recover(&db).unwrap();
+            let e = current(&db).unwrap().unwrap();
+            assert_eq!(e.status, "uncertain");
+            assert_eq!(submission_recovery::age(&e, stamp(submitted) + 3000), 3000);
+            if pm {
+                reading_pm25(&db, next, Some(83.));
+            } else {
+                reading(&db, next, Some(2.));
+            }
+            let later = parse(next).unwrap();
+            assert!(observe(&mut db, later, true).unwrap().is_none());
+            assert_eq!(
+                setting(&db, "flight_waiting_hour").unwrap().as_deref(),
+                Some(next)
+            );
+            if outcome == "已取消" {
+                apply_observation(&db, &e.id, &e.name, outcome).unwrap();
+            } else {
+                let success = outcome == "执行成功";
+                let data = serde_json::json!({"eventId":e.id,"url":PLAN_URL,"name":e.name,"status":null,"conflict":false,
+                    "endedTask":{"taskId":uuid::Uuid::new_v4().to_string(),"plannedStartTime":stamp(submitted),
+                        "actualTimeMissing":!success,"mission":{"missionId":0,"missionName":e.name,
+                            "startTime":if success {stamp(submitted)} else {0}, "endTime":if success {stamp(submitted)+600000} else {0}},
+                        "status":outcome,"mediaReady":false}});
+                submission_recovery::verify(&db, e.clone(), &data).unwrap();
+            }
+            recover(&db).unwrap();
+            assert!(current(&db).unwrap().is_none());
+            let archived: Event = serde_json::from_str(
+                &setting(&db, &format!("flight_history:{}", e.id))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                archived.status,
+                match outcome {
+                    "执行成功" => "completed",
+                    "已取消" => "canceled",
+                    _ => "flight_error",
+                }
+            );
+            let replacement = observe(&mut db, later, true).unwrap().unwrap();
+            assert_eq!(replacement.source_hour.as_deref(), Some(next));
+            assert_eq!(replacement.name.starts_with("PM2.5"), pm);
+            assert_ne!(replacement.id, e.id);
+            assert!(submitted_for_hour(&db, h).unwrap());
+            assert!(!submitted_for_hour(&db, next).unwrap());
+            assert!(observe(&mut db, later, true).unwrap().is_none());
+        }
+    }
+}

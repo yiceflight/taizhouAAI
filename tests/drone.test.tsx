@@ -82,6 +82,19 @@ describe('drone task display',()=>{
     if (!waiting) expect(flightSummary(d, true, now).needsManualLaunch).toBe(true);
   });
 
+  it('shows automatic recheck progress without asking the operator to close the draft', () => {
+    const d = data();
+    d.flight.event = { ...event('review_pending'), draftPhase: 'reviewRequired', draftAbsentAt: now };
+    d.flight.waitingHour = '2026-12-31 14:00:00';
+    const doc = render(d);
+    const status = doc.querySelector('.drone-status-copy')?.textContent;
+    expect(status).toContain('等待自动复核');
+    expect(status).toContain('2026-12-31 14:00');
+    expect(status).toContain('自动归档');
+    expect(status).not.toContain('核查后结束任务');
+    expect(button(doc, '立即执行任务')).toBeUndefined();
+  });
+
   it.each([false, true])('shows the lost draft receipt during review, preview %s', preview => {
     const d = data();
     d.flight.event = { ...event('review_pending'), draftPhase: 'reviewRequired', preview, error: '原草稿已离开托管分组' };
@@ -386,4 +399,23 @@ it('offers status refresh and explicit resolution for a DJI weather-blocked draf
   expect(button(doc, '去司空确认阻飞 ↗')).toBeDefined();
   d.flight.event.error = '客户端天气不通过';
   expect(button(render(d), '核查后结束任务')).toBeUndefined();
+});
+
+it('shows submission checks, escalation and click evidence without enabling replay', () => {
+  const d = data();
+  d.flight.event = { ...event('uncertain'), submissionCheck: { since: now, attemptedAt: now, dockOnline: false } };
+  const c = d.flight.event.submissionCheck!;
+  expect(flightSummary(d,true,now+299999).detail).toContain('每 30 秒');
+  expect(flightSummary(d,true,now+300000).detail).toContain('每 2 分钟');
+  expect(flightSummary(d,true,now+1800000).detail).toContain('机场状态');
+  for (const [alert, label] of [['unconfigured','管理员邮箱'], ['failed','将自动重试'], ['sent','已向管理员发送告警']] as const) {
+    c.alert = alert;
+    expect(flightSummary(d,true,now+3600000).detail).toContain(label);
+  }
+  const panel = () => renderToStaticMarkup(<MonitoringPanel data={d} busy={false} ready started action={async()=>true} onPrepare={()=>{}} onFlight={()=>{}}/>);
+  expect(panel()).toContain('点击结果未知');
+  expect(panel()).toContain('机场离线');
+  c.clickedAt = now + 1;
+  expect(panel()).toContain('已记录点击确定');
+  expect(panel()).not.toContain('立即执行任务');
 });

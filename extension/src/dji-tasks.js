@@ -193,6 +193,39 @@ export async function readDjiTasks(expectedUrl, options = {}) {
   // The validated API page is the source of task records. Its request starts
   // even if FlightHub hasn't rendered the table or another panel is spinning.
   const rowDeadline = Date.now() + 2000;
+  if (options.lookupName) {
+    // No table interactions, history cursor changes or media reads on the live draft.
+    const dock = async () => {
+      const response = await fetch(origin + '/manage/api/v1/projects/' + projectId + '/topologies', {
+        method: 'GET', credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8000),
+        headers: token ? { 'X-User-Token': token } : { 'X-Auth-Token': auth },
+      });
+      if (!response.ok) return null;
+      const result = await response.json();
+      if (result.code !== 0 || !Array.isArray(result.data?.list)) return null;
+      const docks = result.data.list.flatMap(item => item.parents || []).filter(item => item.device_sn === 'AHRXNBN00A029A');
+      return docks.length === 1 && docks[0].device_model?.key === '3-3-0' && typeof docks[0].device_online_status === 'boolean'
+        ? docks[0].device_online_status : null;
+    };
+    const [page, dockOnline] = await Promise.all([request(1).catch(() => null), options.checkDock ? dock().catch(() => null) : null]);
+    if (location.href !== expectedUrl) throw new Error('任务读取期间页面已切换，请重试');
+    if (!page) return { apiUnavailable: true, dockOnline };
+    const matches = page.list.filter(row => typeof row?.name === 'string' && row.name.trim() === options.lookupName);
+    // Check the newest page on every pass. When it misses, advance a separate
+    // one-page cursor so an outage longer than 50 executions is recoverable.
+    const last = Math.ceil(page.pagination.total / 50);
+    let nextPage = 2;
+    if (!matches.length && last > 1) {
+      const index = Number.isSafeInteger(options.page) && options.page >= 2 && options.page <= last ? options.page : 2;
+      const history = await request(index).catch(() => null);
+      if (!history || history.pagination.total !== page.pagination.total) return { apiUnavailable: true, dockOnline };
+      matches.push(...history.list.filter(row => typeof row?.name === 'string' && row.name.trim() === options.lookupName));
+      nextPage = index < last ? index + 1 : 2;
+    }
+    if (matches.length > 1) return { conflict: true, dockOnline };
+    try { return { endedTask: matches.length ? normalize(matches[0]) : null, dockOnline, nextPage }; }
+    catch { return { conflict: true, dockOnline }; }
+  }
   const first = await request(1);
   if (first.list.length) visible = await visibleRows(rowDeadline, first.list);
   const tasks = new Map(first.list.map(row => { const task = normalize(row); return [task.taskId, task]; }));
@@ -223,4 +256,21 @@ export async function readDjiTasks(expectedUrl, options = {}) {
     cursor: includeHistory ? page <= lastPage ? { apiVersion: 1, page, total: first.pagination.total } : null : options.cursor ?? null,
     historyScan: includeHistory && !historyChanged ? { startPage, nextPage: page, total: first.pagination.total } : null,
     historyComplete: includeHistory && !historyError && page > lastPage, historyError };
+}
+
+// Serialized alongside both readers. An interrupted list read is usable only
+// if it hasn't already seen a potentially conflicting plan.
+export async function reconcileFlightStatus(url, name, checkDock, readTasks, readList, page) {
+  const evidence = {};
+  const [api, list] = await Promise.all([
+    readTasks(url, { lookupName: name, checkDock, page }).catch(() => ({ apiUnavailable: true })),
+    readList ? readList(name, url, evidence).catch(() => null) : null,
+  ]);
+  if (location.href !== url) throw new Error('司空核查期间页面已切换');
+  const status = list?.status ?? null;
+  const conflict = !!api.conflict || !!evidence.ambiguous || (!status && !!evidence.sawPlan)
+    || !!(evidence.taskId && api.endedTask && evidence.taskId !== api.endedTask.taskId)
+    || !!(status && api.endedTask && status !== api.endedTask.status);
+  return { url, name, status, taskId: evidence.taskId, flightTime: list?.flightTime, conflict, apiUnavailable: !!api.apiUnavailable,
+    endedTask: api.endedTask ?? null, nextPage: api.nextPage, dockOnline: api.dockOnline ?? null };
 }

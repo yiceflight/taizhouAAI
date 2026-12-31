@@ -16,7 +16,20 @@ export type WindRouteRule = { startDegrees: number; endDegrees: number; route: s
 export type WorkspaceSettings = { potassiumEnabled?: boolean; pm25Enabled?: boolean; potassiumThreshold: number; pm25Threshold: number; takeoffDelayMinutes: number; noFlyPeriods?: NoFlyPeriod[]; routeSelectionMode?: RouteSelectionMode; windRouteRules?: WindRouteRule[] };
 export type FlightRoute = { routeId: string; name: string; updateTime?: number; folderPath?: { id: string; name: string }[] };
 export const defaultSettings: WorkspaceSettings = { potassiumThreshold: 1.0, pm25Threshold: 30, takeoffDelayMinutes: 5, noFlyPeriods: [{ start: '05:00', end: '08:00' }], windRouteRules: [] };
-export type FlightEvent = { id: string; observedAt: string; sourceHour?: string | null; potassium: number | null; pm25?: number | null; route?: string | null; name: string; status: 'countdown' | 'preparing' | 'review_pending' | 'ready' | 'submitting' | 'submitted' | 'uncertain' | 'flying' | 'paused' | 'completed' | 'flight_error' | 'failed' | 'not_flown' | 'restricted' | 'canceled' | 'dismissed'; error: string | null; preview: boolean; source?: string; launchAt?: number | null; retryAt?: number | null; manualConfirmation?: boolean | null; draftPhase?: 'unknown' | 'new' | 'legacyEntryUnopened' | 'requested' | 'formEntered' | 'reviewRequired'; attempt?: number; statusCheckError?: string | null; statusCheckedAt?: number | null; weatherOverrideConfirmedAt?: number | null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
+export type SubmissionCheck = {
+  since: number; claimedAt?: number | null; attemptedAt?: number | null; clickedAt?: number | null;
+  dockOnline?: boolean | null; alert?: 'unconfigured' | 'configError' | 'sending' | 'failed' | 'sent' | null;
+};
+export function submissionProgress(check: SubmissionCheck, now: number) {
+  const minutes = Math.max(0, Math.floor((now - check.since) / 60000));
+  const alert = check.alert && {
+    unconfigured: '未发送告警，请在邮件设置中配置管理员邮箱和 SMTP 密码', configError: '未发送告警，请检查邮件配置',
+    sending: '管理员告警发送结果待确认', failed: '管理员告警发送未确认，将自动重试', sent: '已向管理员发送告警',
+  }[check.alert];
+  const phase = minutes < 5 ? '每 30 秒核查一次' : minutes < 30 ? '每 2 分钟核查一次' : '每 2 分钟复核任务和机场状态';
+  return [phase, minutes >= 60 && (alert || '正在检查告警配置'), '不会重复起飞'].filter(Boolean).join(' · ');
+}
+export type FlightEvent = { id: string; observedAt: string; sourceHour?: string | null; potassium: number | null; pm25?: number | null; route?: string | null; name: string; status: 'countdown' | 'preparing' | 'review_pending' | 'ready' | 'submitting' | 'submitted' | 'uncertain' | 'flying' | 'paused' | 'completed' | 'flight_error' | 'failed' | 'not_flown' | 'restricted' | 'canceled' | 'dismissed'; error: string | null; preview: boolean; source?: string; launchAt?: number | null; retryAt?: number | null; manualConfirmation?: boolean | null; draftPhase?: 'unknown' | 'new' | 'legacyEntryUnopened' | 'requested' | 'formEntered' | 'reviewRequired'; attempt?: number; statusCheckError?: string | null; statusCheckedAt?: number | null; draftAbsentAt?: number | null; submissionCheck?: SubmissionCheck | null; weatherOverrideConfirmedAt?: number | null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
 export type HourDisposition = { assessment?: boolean; sync: boolean; at: number | null; task: string | null; title: string; detail: string };
 export type MonitorView = { dispositions?: Record<string, HourDisposition[]>; weather?: WeatherView; enabled: boolean; syncing: boolean; lastAttempt: string | null; lastSuccess: string | null; error: string | null; total: number; rows: HourRow[]; queryThrough: string | null; settings: WorkspaceSettings; flight: { waitingHour?: string | null; manualHourSubmitted?: boolean; threshold: number; delayMinutes?: number; attemptLimit?: number; event: FlightEvent | null; records?: FlightEvent[]; tasksClearedAt?: number | null; routes?: FlightRoute[]; selectedRoute?: string; routesSyncedAt?: number | null } };
 export const siteLabels: Record<SiteHealth['state'], string> = { blocked: '等待插件', unchecked: '待验证', not_open: '待打开', ready: '已验证', login_required: '需登录', forbidden: '无访问权限', page_required: '需打开业务页', error: '检测异常' };
@@ -110,6 +123,11 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
         tone: 'warning',
       };
     }
+    if (event.submissionCheck && ['uncertain', 'submitted'].includes(event.status)) {
+      const delayed = now - event.submissionCheck.since >= 3600000;
+      return { title: delayed ? '无人机 · 起飞结果已等待 1 小时以上' : event.status === 'uncertain' ? '无人机 · 起飞结果待核查' : '无人机 · 起飞请求已提交',
+        detail: submissionProgress(event.submissionCheck, now), tone: delayed || event.statusCheckError || event.status === 'uncertain' ? 'warning' : 'active' };
+    }
     switch (event.status) {
       case 'countdown': {
         const seconds = Math.max(0, Math.ceil(((event.launchAt ?? now) - now) / 1000));
@@ -127,17 +145,24 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
       case 'not_flown': return { title: '无人机 · 司空天气阻飞', detail: event.error || event.statusCheckError || '请到司空页面核查阻飞原因', tone: 'warning' };
       case 'review_pending':
       case 'ready': {
-        if (event.draftPhase === 'reviewRequired') {
-          const preview = event.preview || event.source === 'preview';
+        const preview = event.preview || event.source === 'preview';
+        if (!preview && event.draftPhase === 'reviewRequired' && event.draftAbsentAt) {
+          const waiting = data.flight.waitingHour ? data.flight.waitingHour.slice(0, 16) + ' 的超标巡查正在等待。' : '';
+          return { title: '过期草稿 · 等待自动复核', tone: 'warning',
+            detail: waiting + '首次核查未找到「' + event.name + '」。再次完整核查仍无记录且没有提交迹象时，系统将自动归档并重新评估最新数据。' };
+        }
+        if (event.draftPhase === 'reviewRequired' && (preview || !data.flight.waitingHour)) {
           return { title: preview ? '填写演练 · 原草稿待核查' : '巡飞计划 · 正在核查原任务',
             detail: event.error || (preview ? '请核查原草稿，或结束本次演练。' : '正在按原计划名称查询司空任务。'), tone: 'warning' };
         }
-        if (event.preview || event.source === 'preview') return { title: '填写演练 · 已就绪', detail: '仅演练填写 · 不会提交起飞请求', tone: 'warning' };
+        if (preview) return { title: '填写演练 · 已就绪', detail: '仅演练填写 · 不会提交起飞请求', tone: 'warning' };
         if (event.statusCheckError?.startsWith('司空平台天气阻飞：')) return { title: '无人机 · 司空天气阻飞', detail: event.statusCheckError, tone: 'warning' };
         const hour = (event.sourceHour || event.observedAt).slice(0, 16);
         if (data.flight.waitingHour) {
           const waiting = data.flight.waitingHour.slice(0, 16);
-          return { title: '超标巡查 · 等待上一任务核查', detail: `${waiting} 的超标巡查正在等待。请到司空核查 ${hour} 的计划；确认已结束或取消后，可在「更多」中结束任务。`, tone: 'warning' };
+          const reason = event.draftPhase === 'reviewRequired' ? event.error : null;
+          return { title: '超标巡查 · 等待上一任务核查',
+            detail: [`${waiting} 的超标巡查正在等待。`, reason, `请到司空核查 ${hour} 的计划，确认已结束或已取消后，选择「更多 → 核查后结束任务」。`].filter(Boolean).join(' '), tone: 'warning' };
         }
         return { title: '巡飞计划 · 状态待核查', detail: hour + ' 的计划仍待核查。请到司空查看原任务状态。', tone: 'warning' };
       }

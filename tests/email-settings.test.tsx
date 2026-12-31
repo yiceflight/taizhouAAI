@@ -129,3 +129,16 @@ it('requires recipients and links directly to settings', async () => {
   expect(openSettings).toHaveBeenCalledOnce();
   expect(ipc.invoke.mock.calls.some(call => call[0] === 'send_flight_report_email')).toBe(false);
 });
+
+it('keeps flight alerts separate from report recipients and permits disabling them', async () => {
+  const ref = createRef<EmailSettingsHandle>();
+  await act(async () => root.render(<EmailSettingsSection ref={ref} onBusyChange={() => {}} />));
+  const admin = document.querySelector<HTMLInputElement>('#flight-alert-recipient')!;
+  expect(admin.value).toBe('');
+  for (const address of ['bad', 'admin@example.com', '']) {
+    await act(async () => { admin.value = address; admin.dispatchEvent(new window.Event('input', { bubbles: true })); });
+    await act(async () => { expect(await ref.current!.saveIfDirty()).toBe(address !== 'bad'); });
+    if (address === 'bad') expect(document.querySelector('[role="alert"]')?.textContent).toContain('管理员邮箱地址无效');
+    else expect(ipc.invoke).toHaveBeenLastCalledWith('save_email_settings', { alertRecipient: address, recipients: saved.recipients, username: saved.username, password: '' });
+  }
+});

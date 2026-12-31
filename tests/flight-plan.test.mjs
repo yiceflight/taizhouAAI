@@ -1,4 +1,5 @@
 import { createDjiWorkspace } from '../extension/src/dji-workspace.js';
+import { readDjiTasks, reconcileFlightStatus } from '../extension/src/dji-tasks.js';
 import { evaluateBackgroundRead } from '../extension/src/background-read.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -703,6 +704,38 @@ test('a preparation retry can fill only the original live draft after a worker r
   }
 });
 
+test('a failed first workspace acquisition can resume, but missing draft evidence still requires review', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function prepareFlight(job)'), worker.indexOf('async function submitFlight(job)'));
+  const stored = {};
+  let attempts = 0;
+  const chrome = {
+    storage: { local: { get: async () => structuredClone(stored), set: async values => Object.assign(stored, values) } },
+    tabs: { create: async () => {
+      if (++attempts === 1) throw new Error('司空工作页正被占用');
+      return { id: 42, status: 'loading', url: PLAN_URL };
+    } },
+  };
+  const restart = () => runInNewContext('let capturing=false; ' + source + '; prepareFlight', {
+    chrome, ...workspaceBindings(chrome), validatePlanJob, PLAN_URL, debuggerSession: { release: async () => {} },
+  });
+  const resume = { ...job, resumingPreparation: true };
+  await assert.rejects(restart()(job), /正被占用/);
+  stored['flight-submit-' + job.eventId] = { attemptedAt: Date.now() };
+  await assert.rejects(restart()(resume), /禁止重复填写/);
+  delete stored['flight-submit-' + job.eventId];
+  stored['flight-review-' + job.eventId] = { canceled: true };
+  await assert.rejects(restart()(resume), /用户已取消/);
+  delete stored['flight-review-' + job.eventId];
+  assert.equal((await restart()(resume)).status, 'waiting_for_entry');
+  assert.equal(stored['flight-entry-' + job.eventId].phase, 'waiting');
+  delete stored['flight-entry-' + job.eventId];
+  delete stored['flight-' + job.eventId];
+  assert.equal((await restart()(resume)).status, 'review_required');
+  assert.equal(attempts, 2);
+});
+
 test('legacy event tabs require a verified unopened list before entry', async () => {
   const { readFile } = await import('node:fs/promises');
   const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
@@ -917,7 +950,7 @@ test('worker and serialized renderer enforce the same absolute deadline and live
   const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
   const source = worker.slice(worker.indexOf('async function submitFlight(job)'), worker.indexOf('async function openPreparedFlight(job)'));
   const start = Date.parse('2026-12-28T04:59:59.800+08:00');
-  for (const scenario of ['valid', 'boundary', 'at deadline', 'debugger', 'storage', 'touched', 'dialog']) {
+  for (const scenario of ['valid', 'lost row', 'boundary', 'at deadline', 'debugger', 'storage', 'touched', 'dialog']) {
     let clock = start;
     const expiresAt = start + (scenario === 'boundary' ? 200 : scenario === 'at deadline' ? 600 : 100000);
     const f = fixture({ folderTest: true, submit: true });
@@ -932,6 +965,7 @@ test('worker and serialized renderer enforce the same absolute deadline and live
     const clicks = [];
     document.querySelector('#confirm').onclick = () => {
       clicks.push(clock);
+      if (scenario === 'lost row') return;
       location.href = PLAN_URL;
       document.body.innerHTML = '<table><tr><td><span>' + job.name + '</span></td></tr></table>';
     };
@@ -962,7 +996,15 @@ test('worker and serialized renderer enforce the same absolute deadline and live
     const execute = runInNewContext('let capturing=false; ' + source + '; submitFlight', { chrome, ...workspaceBindings(chrome),
       debuggerSession, Date: fakeDate, JSON, PLAN_URL, PLAN_RECIPE, validateSubmitJob, findPlanForm, planDraftGuard,
       fillFlightPlan, readFlightSubmissionIssue, evaluationValue });
-    const receipt = await execute({ ...job, type: 'dji-submit', submit: true, expiresAt, folderPath: [{ id: 'folder-target', name: '日常巡逻航线' }] });
+    const request = { ...job, type: 'dji-submit', submit: true, expiresAt, folderPath: [{ id: 'folder-target', name: '日常巡逻航线' }] };
+    if (scenario === 'lost row') {
+      await assert.rejects(execute(request), /未收到可核对/);
+      assert.equal(stored['flight-submit-' + job.eventId].clickedAt, start + 600);
+      await assert.rejects(execute(request), /禁止重复提交/);
+      assert.deepEqual(clicks, [start + 600]);
+      continue;
+    }
+    const receipt = await execute(request);
     if (scenario === 'valid') {
       assert.equal(receipt.status, 'submitted', receipt.detail);
       assert.deepEqual(clicks, [start + 600]);
@@ -973,5 +1015,140 @@ test('worker and serialized renderer enforce the same absolute deadline and live
       assert.match(receipt.detail, scenario === 'touched' ? /归属已变化/ : scenario === 'dialog' ? /要求人工确认/ : /期限已过/);
       assert.deepEqual(clicks, []);
     }
+  }
+});
+
+test('only two complete FlightHub lists can report absence, never an unknown or conflicting row', async () => {
+  for (const scenario of ['empty', 'other', 'unknown', 'conflict', 'single tab', 'stuck tab', 'blank', 'error', 'date filter']) {
+    const { window, document } = parseHTML('<html><body><button role="tab">未完成</button><button role="tab">已结束</button><table><tbody></tbody></table></body></html>');
+    window.HTMLElement.prototype.getClientRects = () => [1];
+    if (scenario === 'single tab') document.querySelectorAll('button')[1].remove();
+    if (scenario === 'error') document.body.insertAdjacentHTML('beforeend', '<div role="alert">登录失效</div>');
+    if (scenario === 'date filter') document.body.insertAdjacentHTML('beforeend', '<input placeholder="结束日期" value="2026-12-01">');
+    const tabs = [...document.querySelectorAll('button')];
+    tabs.forEach((tab, index) => tab.onclick = () => {
+      tabs.forEach(item => item.setAttribute('aria-selected', String(item === tab && scenario !== 'stuck tab')));
+      let html = '<tr><td class="plan-app-ant-table-placeholder">暂无数据</td></tr>';
+      if (scenario === 'blank') html = '';
+      if (['unknown', 'conflict', 'other'].includes(scenario)) {
+        const label = scenario === 'other' ? '其他任务' : job.name;
+        const status = scenario === 'unknown' ? '未知状态' : index ? '执行成功' : '执行中';
+        html = '<tr><td class="plan-name-wrapper">' + label + '</td><td>' + status + '</td></tr>';
+      }
+      document.querySelector('tbody').innerHTML = html;
+    });
+    const result = await runInNewContext('(' + readFlightStatus.toString() + ')(name,url)', {
+      name: job.name, url: PLAN_URL, document, location: { href: PLAN_URL }, setTimeout: fn => fn(),
+    });
+    assert.equal(result.status, null, scenario);
+    assert.equal(result.planAbsent, ['empty', 'other'].includes(scenario), scenario);
+  }
+});
+
+test('expired automatic review leaves only an untouched original and rechecks the extension claim after list reads', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function watchFlight(job)'), worker.indexOf('async function syncDjiTasks(job)'));
+  for (const scenario of ['expired', 'claimed', 'operator', 'renamed', 'lost guard', 'modal', 'ordinary', 'claim during read']) {
+    const { window, document } = parseHTML('<html><body><input placeholder="请输入计划名称"></body></html>');
+    window.HTMLElement.prototype.getClientRects = () => [1];
+    document.querySelector('input').value = scenario === 'renamed' ? '其他计划' : job.name;
+    if (scenario === 'modal') document.body.insertAdjacentHTML('beforeend', '<div role="dialog">请确认提交</div>');
+    const tab = { id: 42, url: PLAN_URL + '/create-plan', status: 'complete' };
+    const location = { get href() { return tab.url; }, set hash(value) { assert.equal(value, '#/plan'); tab.url = PLAN_URL; } };
+    if (scenario !== 'lost guard') document[Symbol.for('taizhou.planDraft')] = {
+      check() {}, name: job.name, eventId: job.eventId, clicked: true, entered: true, valid: true, operatorTouched: scenario === 'operator',
+    };
+    const claim = 'flight-submit-' + job.eventId;
+    const stored = { ['flight-' + job.eventId]: tab.id, ['flight-entry-' + job.eventId]: { phase: 'review', tabId: tab.id } };
+    if (scenario === 'claimed') stored[claim] = { attemptedAt: 1 };
+    const chrome = {
+      storage: { local: { get: async () => ({ ...stored }) } },
+      tabs: { getInGroup: async () => tab },
+      debugger: { sendCommand: async (_, __, { expression }) => ({ result: { value: runInNewContext(expression, {
+        document, location, getComputedStyle: () => ({ visibility: 'visible' }),
+      }) } }) },
+    };
+    const bindings = workspaceBindings(chrome);
+    bindings.djiWorkspace.acquire = async () => tab;
+    bindings.djiWorkspace.waitReady = async () => tab;
+    const watch = runInNewContext(source + '; watchFlight', {
+      chrome, ...bindings, PLAN_URL, planDraftGuard, readFlightSubmissionIssue, readFlightStatus, evaluationValue,
+      debuggerSession: { acquire: async () => true, release: async () => {} },
+      evaluateBackgroundRead: async () => {
+        if (scenario === 'claim during read') stored[claim] = { attemptedAt: 1 };
+        return { result: { value: { name: job.name, url: PLAN_URL, status: null, checkedBothLists: true, planAbsent: true } } };
+      },
+    });
+    const request = { ...job, type: 'dji-status', expiredDraft: scenario !== 'ordinary' };
+    if (scenario === 'modal') await assert.rejects(watch(request), /人工确认/);
+    else assert.equal((await watch(request)).status, 'waiting_for_draft');
+    if (scenario === 'expired' || scenario === 'claim during read') {
+      assert.equal(tab.url, PLAN_URL);
+      const receipt = await watch(request);
+      assert.equal(receipt.noSubmissionClaim, scenario === 'expired');
+      assert.equal(receipt.eventId, job.eventId);
+    } else assert.equal(tab.url, PLAN_URL + '/create-plan', scenario);
+  }
+});
+
+test('read-only reconciliation keeps conflicts, distinguishes API outages and recognizes explicit cancellation', async () => {
+  const { window, document } = parseHTML('<button>未完成</button><button>已结束</button><table><tbody></tbody></table>');
+  window.HTMLElement.prototype.getClientRects = () => [1];
+  for (const scenario of ['执行中', '已取消', 'conflict', 'duplicate', 'missing', 'api error']) {
+    [...document.querySelectorAll('button')].forEach((tab, index) => tab.onclick = () => {
+      const status = index ? '执行成功' : scenario === '已取消' ? '已取消' : '执行中';
+      const row = '<tr><td><span>' + job.name + '</span></td><td><span>' + status + '</span></td></tr>';
+      document.querySelector('tbody').innerHTML = scenario === 'missing' || (index && scenario !== 'conflict') ? '' : scenario === 'duplicate' ? row + row : row;
+    });
+    const api = async () => {
+      if (scenario === 'api error' || scenario === '已取消') throw Error('offline');
+      return { endedTask: { status: '执行成功' } };
+    };
+    const result = await runInNewContext('(' + reconcileFlightStatus.toString() + ')(url,name,false,api,' + readFlightStatus.toString() + ')', {
+      document, location: { href: PLAN_URL }, url: PLAN_URL, name: job.name, api, setTimeout: fn => fn(),
+    });
+    assert.equal(result.conflict, ['执行中', 'conflict', 'duplicate'].includes(scenario), scenario);
+    if (scenario === '已取消') assert.equal(result.status, '已取消');
+    if (scenario === 'api error') assert.equal(result.status, '执行中');
+    if (scenario === 'missing') assert.equal(result.endedTask.status, '执行成功');
+  }
+});
+
+test('watcher runs serialized lookup on original draft without navigating and refreshes only an available workspace', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const worker = await readFile(new URL('../extension/src/service-worker.js', import.meta.url), 'utf8');
+  const source = worker.slice(worker.indexOf('async function watchFlight(job)'), worker.indexOf('async function syncDjiTasks(job)'));
+  for (const draft of [true, false]) {
+    const location = new URL(PLAN_URL + (draft ? '/create-plan' : ''));
+    const tab = { id: 42, status: 'complete', url: location.href };
+    const stored = { ['flight-submit-' + job.eventId]: { name: job.name, attemptedAt: 123, clickedAt: 456 } };
+    if (draft) stored['flight-' + job.eventId] = 42;
+    const chrome = { storage: { local: { get: async () => stored } }, tabs: { getInGroup: async () => tab },
+      debugger: { sendCommand: async () => ({ result: { value: { foreign: false, issue: null } } }) } };
+    const bindings = workspaceBindings(chrome);
+    const refreshes = [];
+    bindings.djiWorkspace.acquire = async options => { assert.equal(draft, false); refreshes.push(options.fresh); return tab; };
+    const watch = runInNewContext(source + '; watchFlight', {
+      chrome, ...bindings, PLAN_URL, readFlightSubmissionIssue, planDraftGuard, evaluationValue, readFlightStatus, readDjiTasks, reconcileFlightStatus,
+      debuggerSession: { acquire: async () => true, release: async () => {} },
+      evaluateBackgroundRead: async (_, id, { expression }) => ({ result: { value: await runInNewContext(expression, {
+        location, localStorage: { getItem: () => 'fixture' }, URLSearchParams, AbortSignal,
+        fetch: async (url, options) => {
+          assert.equal(options.method, 'GET');
+          return { ok: true, json: async () => ({ code: 0, data: { list: [], pagination: { page: 1, page_size: 50, total: 0 } } }) };
+        },
+      }) } }),
+    });
+    for (const checkDock of [false, true]) {
+      const result = await watch({ ...job, type: 'dji-status', reconcile: true, checkDock });
+      assert.equal(result.onDraft, draft);
+      assert.equal(result.status, null);
+      assert.equal(result.attemptedAt, 123);
+      assert.equal(result.clickedAt, 456);
+      assert.equal(result.eventId, job.eventId);
+      assert.equal(result.apiUnavailable, false);
+    }
+    assert.deepEqual(refreshes, draft ? [] : [false, true]);
   }
 });

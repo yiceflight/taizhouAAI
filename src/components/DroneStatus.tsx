@@ -119,7 +119,9 @@ export function DroneStatus({ data, ready, started, busy, action, onFlight, comp
       <header className="settings-header"><div><h2 id={`${id}-title`}>{preview ? '结束本次填写演练？' : '核查后结束本地任务？'}</h2><p id={`${id}-description`}>{preview ? '演练仅填写计划，不发送起飞请求。' : '请先到司空确认原计划已结束或已取消。'}</p></div></header>
       <div className="drone-task-body">
         <dl><div><dt>任务</dt><dd>{taskDialog.event.name}</dd></div><div><dt>{taskDialog.event.source === 'auto' ? '触发数据时间' : '任务创建时间'}</dt><dd>{taskDialog.event.observedAt || '暂无记录'}（北京时间）</dd></div><div><dt>任务回执</dt><dd>{taskDialog.event.error || '未获取到具体原因，请到巡查任务中核查。'}</dd></div></dl>
-        <p>结束后保留原任务状态、回执和天气记录，解除本地占用。此操作不会取消平台计划，也不会发起新的起飞请求。</p>{!preview && <label className="manual-launch-override"><input type="checkbox" checked={resolutionConfirmed} disabled={changed || dismissing} onChange={e => setResolutionConfirmed(e.target.checked)} />我已在司空核实：原计划已结束或已取消，不存在待执行或正在执行的任务。</label>}
+        <p>结束后保留原任务状态、回执和天气记录，解除本地占用。此操作不会取消平台计划。</p>
+        {data?.flight.waitingHour && <p className="notice warning">{data.flight.waitingHour.slice(0, 16)} 的超标巡查正在等待。结束后系统会重新评估，符合条件时将自动进入起飞倒计时。</p>}
+        {!preview && <label className="manual-launch-override"><input type="checkbox" checked={resolutionConfirmed} disabled={changed || dismissing} onChange={e => setResolutionConfirmed(e.target.checked)} />我已在司空核实：原计划已结束或已取消，不存在待执行或正在执行的任务。</label>}
         {(changed || dismissError) && <p className="notice warning" role="alert">{changed ? '任务状态已变化，请关闭后查看当前任务。' : dismissError}</p>}
       </div>
       <footer className="settings-footer"><button className="secondary-button" autoFocus disabled={dismissing} onClick={closeDialog}>继续保留提醒</button><button className="primary-button" disabled={changed || busy || dismissing || (!preview && !resolutionConfirmed)} onClick={() => void dismiss()}>{dismissing ? '正在处理…' : preview ? '确认结束演练' : '确认已核查并结束'}</button></footer>

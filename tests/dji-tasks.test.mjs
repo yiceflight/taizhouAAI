@@ -468,3 +468,50 @@ test('slow plan loads survive timeouts and worker restarts; status and sync shar
   assert.deepEqual(reads, [1, 1, 1]);
   assert.deepEqual(refreshes, [1, 1]);
 });
+
+test('submission lookup scans one additional history page without touching a draft or report progress', async () => {
+  const f = fixture({ total: 160, document: { querySelectorAll: () => assert.fail('must not touch the draft') } });
+  f.location.hash = '#/plan/create-plan';
+  const options = { lookupName: '巡查-130' };
+  const first = await f.run(options);
+  assert.equal(first.nextPage, 3);
+  assert.equal(first.endedTask, null);
+  const second = await f.run({ ...options, page: first.nextPage });
+  assert.equal(second.endedTask.taskId, row(130).uuid);
+  assert.equal(second.endedTask.status, '执行成功');
+  assert.equal(second.cursor, undefined);
+  assert.deepEqual(f.requests.map(r => r.page), [1, 2, 1, 3]);
+  assert.equal(f.location.hash, '#/plan/create-plan');
+  assert.equal((await f.run({ ...options, page: 4 })).nextPage, 2);
+});
+test('duplicate, wrong dock and incomplete history cannot supply a terminal result', async () => {
+  for (const map of [r => ({ ...r, name: '巡查-1' }), r => ({ ...r, sn: 'foreign' }), r => ({ ...r, prj_uuid: 'foreign' })]) {
+    const result = await fixture({ total: 2, map }).run({ lookupName: '巡查-1' });
+    assert.equal(result.conflict, true);
+    assert.equal(result.endedTask, undefined);
+  }
+  const failed = await fixture({ total: 100, failurePage: 2 }).run({ lookupName: '巡查-75' });
+  assert.equal(failed.apiUnavailable, true);
+  assert.equal(failed.endedTask, undefined);
+});
+test('topology is optional, validates the exact airport, and cannot become a flight receipt', async () => {
+  for (const online of [true, false, null]) {
+    const f = fixture({ total: 0 });
+    const api = f.context.fetch;
+    let checks = 0;
+    f.context.fetch = async (url, options) => {
+      if (!url.endsWith('/topologies')) return api(url, options);
+      assert.equal(options.method, 'GET');
+      assert.equal(url, 'https://es-flight-api-cn.djigate.com/manage/api/v1/projects/' + project + '/topologies');
+      checks++;
+      const device = { device_sn: online === null ? 'wrong' : 'AHRXNBN00A029A', device_model: { key: '3-3-0' }, device_online_status: !!online };
+      return { ok: true, json: async () => ({ code: 0, data: { list: [{ parents: [device] }] } }) };
+    };
+    await f.run({ lookupName: '巡查-1' });
+    assert.equal(checks, 0);
+    const result = await f.run({ lookupName: '巡查-1', checkDock: true });
+    assert.equal(checks, 1);
+    assert.equal(result.dockOnline, online);
+    assert.equal(result.endedTask, null);
+  }
+});

@@ -1,4 +1,4 @@
-export type EmailSettings = { recipients: string[]; username: string; configured: boolean };
+export type EmailSettings = { recipients: string[]; alertRecipient?: string; username: string; configured: boolean };
 
 export function mergeRecipients(current: string[], draft: string): string[] {
   const result = [...current];

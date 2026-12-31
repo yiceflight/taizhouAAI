@@ -39,6 +39,7 @@ static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[serde(rename_all = "camelCase")]
 pub struct EmailSettings {
     pub recipients: Vec<String>,
+    pub alert_recipient: String,
     pub username: String,
     pub configured: bool,
 }
@@ -49,6 +50,8 @@ struct StoredEmailSettings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     recipient: String,
     #[serde(default)]
+    alert_recipient: String,
+    #[serde(default)]
     recipients: Vec<String>,
     username: String,
     password: String,
@@ -58,6 +61,7 @@ impl Default for StoredEmailSettings {
         Self {
             recipients: Vec::new(),
             recipient: String::new(),
+            alert_recipient: String::new(),
             username: DEFAULT_USERNAME.into(),
             password: String::new(),
         }
@@ -74,6 +78,7 @@ impl StoredEmailSettings {
                 .chain((!self.recipient.is_empty()).then(|| self.recipient.clone()))
                 .filter(|r| !r.is_empty())
                 .collect(),
+            alert_recipient: self.alert_recipient.clone(),
             username: self.username.clone(),
             configured: !self.password.is_empty(),
         }
@@ -144,6 +149,7 @@ fn updated_settings(
     };
     Ok(StoredEmailSettings {
         recipients: normalized,
+        alert_recipient: current.alert_recipient,
         recipient: String::new(),
         username,
         password,
@@ -185,6 +191,7 @@ pub async fn get_email_settings(app: tauri::AppHandle) -> Result<EmailSettings, 
 #[tauri::command]
 pub async fn save_email_settings(
     app: tauri::AppHandle,
+    alert_recipient: Option<String>,
     recipients: Vec<String>,
     username: String,
     password: String,
@@ -194,7 +201,11 @@ pub async fn save_email_settings(
         let _lock = CONFIG_LOCK.lock().map_err(|_| "邮件配置忙，请重试")?;
         let path = settings_path(&app)?;
         let current = load_settings(&path)?;
-        let next = updated_settings(current, recipients, username, password)?;
+        let mut next = updated_settings(current, recipients, username, password)?;
+        if let Some(address) = alert_recipient {
+            next.alert_recipient = address.trim().to_owned();
+            if !next.alert_recipient.is_empty() { validate_address(&next.alert_recipient, "管理员")?; }
+        }
         // One file replacement commits addresses and password together.
         persist_settings(&path, &next)?;
         Ok(next.public())
@@ -473,10 +484,31 @@ mod tests {
         assert!(diagnostic_message("sender@example.com", "invalid\r\nBcc: other@example.com", vec![]).is_err());
     }
 
+    #[test]
+    fn flight_alert_requires_dedicated_recipient_and_never_includes_password_or_report_list() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut config = dummy_config();
+        assert!(alert_message(&config, &id, "test").unwrap().is_none());
+        config.alert_recipient = "admin@example.com".into();
+        let mail = alert_message(&config, &id, "test").unwrap().unwrap();
+        assert_eq!(mail.envelope().to().len(), 1);
+        assert_eq!(mail.envelope().to()[0].to_string(), "admin@example.com");
+        let wire = String::from_utf8(mail.formatted()).unwrap();
+        assert!(wire.contains(&format!("flight-check-{id}@taizhou-aai.local")));
+        assert!(!wire.contains(&config.password) && !wire.contains(&config.recipients[0]));
+        let mut config = updated_settings(config, vec![], "sender@example.com".into(), String::new()).unwrap();
+        assert_eq!(config.public().alert_recipient, "admin@example.com");
+        config.alert_recipient = "bad@example.com\r\nBcc: another@example.com".into();
+        assert!(alert_message(&config, &id, "test").is_err());
+        config.password.clear();
+        assert!(alert_message(&config, &id, "test").unwrap().is_none());
+    }
+
     fn dummy_config() -> StoredEmailSettings {
         StoredEmailSettings {
             recipients: vec!["first@example.com".into()],
             recipient: String::new(),
+            alert_recipient: String::new(),
             username: "sender@example.com".into(),
             password: "unit-test-secret".into(),
         }
@@ -751,4 +783,30 @@ mod tests {
         assert!(report_path(&root, &id).is_err());
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+fn alert_message(config: &StoredEmailSettings, id: &str, name: &str) -> Result<Option<Message>, String> {
+    if config.alert_recipient.is_empty() || config.password.is_empty() { return Ok(None); }
+    uuid::Uuid::parse_str(id).map_err(|_| "巡查事件编号无效")?;
+    validate_address(&config.alert_recipient, "管理员")?;
+    Message::builder()
+        .from(config.username.parse::<Mailbox>().map_err(|_| "发信地址无效")?)
+        .to(config.alert_recipient.parse::<Mailbox>().map_err(|_| "管理员邮箱无效")?)
+        .message_id(Some(format!("flight-check-{id}@taizhou-aai.local")))
+        .subject("[泰州巡查] 起飞结果超过 1 小时仍待核查")
+        .header(ContentType::TEXT_PLAIN)
+        .body(format!("计划名称：{name}\n事件编号：{id}\n\n客户端仍在自动核查，后续起飞请求暂缓。请检查客户端和 Chrome 的连接及司空登录状态，在司空核实原计划和设备状态。请勿重复下发起飞请求。"))
+        .map(Some).map_err(|_| "无法构建巡查告警邮件".into())
+}
+
+pub(crate) struct FlightAlert(Message, String, String);
+pub(crate) fn prepare_flight_alert(app: &tauri::AppHandle, id: &str, name: &str) -> Result<Option<FlightAlert>, String> {
+    let config = {
+        let _lock = CONFIG_LOCK.lock().map_err(|_| "邮件配置忙")?;
+        load_settings(&settings_path(app)?)?
+    };
+    Ok(alert_message(&config, id, name)?.map(|mail| FlightAlert(mail, config.username, config.password)))
+}
+impl FlightAlert {
+    pub(crate) async fn send(self) -> Result<(), String> { deliver(self.0, self.1, self.2).await }
 }

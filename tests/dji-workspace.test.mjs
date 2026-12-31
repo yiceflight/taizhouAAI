@@ -106,6 +106,35 @@ test('tasks, weather, reports, drafts and status reuse one managed renderer acro
   assert.equal(f.closed.length, 0);
 });
 
+test('a task tab left on the project media page recovers on the same tab after suspension', async () => {
+  for (const role of ['status', 'tasks', 'flight']) {
+    const f = fixture();
+    const tab = await f.workspace.acquire({ role: 'tasks', url: PLAN_URL });
+    await f.workspace.waitReady(tab.id, PLAN_URL);
+    f.tabs.get(tab.id).url = media.split('?')[0];
+    const w = f.restart();
+    const acquired = await w.acquire({ role, key: event, url: PLAN_URL, fresh: role !== 'flight' });
+    assert.equal(acquired.id, tab.id);
+    await w.waitReady(tab.id, PLAN_URL);
+    assert.equal((await w.inspect()).role, role);
+    assert.deepEqual(f.navigations, [[tab.id, PLAN_URL]]);
+    assert.deepEqual(f.reloads, role === 'flight' ? [] : [tab.id]);
+    assert.equal(f.created.length, 1);
+  }
+});
+
+test('recovery never navigates away from an unsettled, foreign or unrecognized page', async () => {
+  for (const change of [{ url: media, status: 'loading' }, { url: draft, pendingUrl: media },
+    { url: media.replace('c7ea6bbc', '12345678') }, { url: PLAN_URL + '/edit-plan' }]) {
+    const f = fixture();
+    const tab = await f.workspace.acquire({ role: 'tasks', url: PLAN_URL });
+    await f.workspace.waitReady(tab.id, PLAN_URL);
+    Object.assign(f.tabs.get(tab.id), change);
+    await assert.rejects(f.restart().acquire({ role: 'status', url: PLAN_URL }), ownerBusy);
+    assert.deepEqual(f.navigations, []);
+  }
+});
+
 test('timed-out navigation is neither replaced nor refreshed before it can be consumed by a later worker', async () => {
   const f = fixture(), w = f.workspace;
   const tab = await w.acquire({ role: 'tasks', url: PLAN_URL, fresh: true });
@@ -240,10 +269,10 @@ test('same group cold entry, discarded list and interrupted navigation resume wi
 });
 
 test('the heartbeat observes user takeover of a pending entry or a positively identified foreign form', async () => {
-  for (const phase of ['waiting', 'entered']) {
+  for (const phase of ['acquiring', 'waiting', 'entered']) {
     const f = fixture();
     const tab = await f.workspace.acquire({ role: 'flight', key: event, url: PLAN_URL });
-    f.saved['flight-entry-' + event] = { phase, tabId: tab.id };
+    f.saved['flight-entry-' + event] = phase === 'acquiring' ? { phase } : { phase, tabId: tab.id };
     f.tabs.get(tab.id).url = draft;
     if (phase === 'entered') {
       assert.equal((await f.workspace.inspect()).role, 'flight');
@@ -260,6 +289,21 @@ test('the heartbeat observes user takeover of a pending entry or a positively id
     assert.equal(f.navigations.length, 0);
     assert.equal(f.created.length, 1);
   }
+});
+
+test('an expired flight can release only its own displaced lease on a completed project view', async () => {
+  const f = fixture();
+  const tab = await f.workspace.acquire({ role: 'flight', key: event, url: PLAN_URL });
+  const release = key => f.workspace.release('flight', key, { expiredDraft: true });
+  f.tabs.get(tab.id).url = media;
+  assert.equal(await f.workspace.release('flight', event), false);
+  assert.equal(await release(other), false);
+  f.tabs.get(tab.id).pendingUrl = draft;
+  assert.equal(await release(event), false);
+  delete f.tabs.get(tab.id).pendingUrl;
+  assert.equal(await release(event), true);
+  assert.equal((await f.workspace.inspect()).role, 'idle');
+  assert.equal(f.navigations.length, 0);
 });
 
 test('acknowledged slow flight navigation is sent once and its old source cannot reclaim a later manual change', async () => {
@@ -283,4 +327,21 @@ test('acknowledged slow flight navigation is sent once and its old source cannot
   assert.equal((await w.acquire(request)).url, team);
   assert.deepEqual(calls, [PLAN_URL]);
   assert.equal(f.created.length, 1);
+});
+
+test('reconciliation reclaims a displaced flight page only on a completed view of the same project', async () => {
+  for (const url of [team, media, draft, media.replace('c7ea6bbc', '12345678'), 'https://fh.dji.com/login']) {
+    const f = fixture();
+    const tab = await f.workspace.acquire({ role: 'flight', key: event, url: PLAN_URL });
+    f.tabs.get(tab.id).url = url;
+    f.saved['flight-submit-' + event] = { attemptedAt: 123 };
+    const release = key => f.workspace.release('flight', key, { reconcile: true });
+    assert.equal(await release(other), false);
+    f.tabs.get(tab.id).status = 'loading';
+    assert.equal(await release(event), false);
+    f.tabs.get(tab.id).status = 'complete';
+    assert.equal(await release(event), [team, media].includes(url));
+    assert.equal(f.saved['flight-submit-' + event].attemptedAt, 123);
+    assert.deepEqual(f.navigations, []);
+  }
 });

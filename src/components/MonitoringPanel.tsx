@@ -175,6 +175,7 @@ export function MonitoringPanel({ data, busy, ready, flightReady = ready, starte
   });
   const { event: plan } = flightDisplay(data);
   const pending = isCurrentFlightEvent(plan);
+  const check = plan && ['uncertain', 'submitted'].includes(plan.status) ? plan.submissionCheck : null;
   const syncRange = range === 'today' ? 'today' : String(range);
   const windRules = settings.windRouteRules ?? [];
   const hasWindRules = windRules.length > 0;
@@ -231,9 +232,14 @@ export function MonitoringPanel({ data, busy, ready, flightReady = ready, starte
         {(plan.status === 'uncertain' || plan.retryAt) && plan.error && <details><summary>查看原始回执</summary><p>{plan.error}</p></details>}
       </div>}
       {pending && plan && !plan.preview && ['review_pending', 'ready', 'submitted', 'uncertain', 'flying', 'paused'].includes(plan.status) && <div className="task-details-copy" role="status">
-        {plan.statusCheckedAt ? <p>最近核查：{new Date(plan.statusCheckedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {plan.statusCheckError ? '核查未完成' : plan.status === 'uncertain' ? '已读取司空任务，起飞结果仍待核查' : '已更新任务状态'}</p> : <p>尚未取得司空状态核查结果。</p>}
+        {plan.statusCheckedAt ? <p>最近核查：{new Date(plan.statusCheckedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {plan.statusCheckError ? '核查未完成' : plan.draftAbsentAt ? '首次核查未找到原计划，等待自动复核' : plan.status === 'uncertain' ? '已读取司空任务，起飞结果仍待核查' : '已更新任务状态'}</p> : <p>尚未取得司空状态核查结果。</p>}
         {plan.statusCheckError && <p>司空核查：{plan.statusCheckError}</p>}
-        {plan.status === 'uncertain' && <p>若刷新后仍查不到原计划，系统会继续核查并阻止重复起飞。</p>}
+        {check && <>
+          <p>核查开始于 {new Date(check.since).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {check.clickedAt ? '已记录点击确定' : check.attemptedAt ? '插件已尝试提交，点击结果未知' : '尚无点击回执'}</p>
+          {check.dockOnline != null && <p>上次核查时机场{check.dockOnline ? '在线' : '离线'}，飞行结果仍需司空任务回执确认。</p>}
+          {data?.flight.waitingHour && <p>{data.flight.waitingHour.slice(0, 16)} 的超标巡查正在等待，原任务结束后将重新评估最新数据。</p>}
+        </>}
+        {plan.status === 'uncertain' && !check && <p>若刷新后仍查不到原计划，系统会继续核查并阻止重复起飞。</p>}
       </div>}
     </section>
     <section className="data-card"><div className="chart-toolbar"><h3>小时变化趋势</h3><div className="button-row"><RangePicker value={range} onChange={setRange} /><div className="view-switcher-buttons" role="group" aria-label="数据展示方式"><button className={viewMode === 'chart' ? 'active' : ''} aria-pressed={viewMode === 'chart'} onClick={() => setViewMode('chart')}>图表</button><button className={viewMode === 'table' ? 'active' : ''} aria-pressed={viewMode === 'table'} onClick={() => setViewMode('table')}>表格</button></div></div></div>

@@ -1006,7 +1006,7 @@ impl Bridge {
         };
         self.request(session, -1, json!({"type":"dji-routes"})).await
     }
-    pub async fn flight_status(&self, event_id: &str, name: &str) -> Result<Value, String> {
+    pub async fn flight_status(&self, event_id: &str, name: &str, expired_draft: bool, lookup_page: Option<u32>, check_dock: bool) -> Result<Value, String> {
         let session = {
             let mut inner = self.0.lock().unwrap();
             prune(&mut inner);
@@ -1027,7 +1027,7 @@ impl Bridge {
         self.request(
             session,
             -1,
-            json!({"type":"dji-status","eventId":event_id,"name":name,"submit":false}),
+            json!({"type":"dji-status","eventId":event_id,"name":name,"submit":false,"expiredDraft":expired_draft,"reconcile":lookup_page.is_some(),"lookupPage":lookup_page,"checkDock":check_dock}),
         )
         .await
     }
@@ -1165,6 +1165,7 @@ impl Bridge {
         let media_request = report_job(&job);
         // Automatic report generation also waits on the task-list sync.
         let report_read = report_read(&job);
+        let reconciling = job["type"] == "dji-status" && job["reconcile"] == true;
         {
             let mut inner = self.0.lock().unwrap();
             prune(&mut inner);
@@ -1243,7 +1244,7 @@ impl Bridge {
             {
                 return Err("司空任务类型与提交标记不匹配。".into());
             }
-            if report_read && matches!(inner.workspace_owners.get(&session), Some(WorkspaceOwner::Manual)) {
+            if (report_read || reconciling) && matches!(inner.workspace_owners.get(&session), Some(WorkspaceOwner::Manual)) {
                 return Err(MANUAL_DRAFT_NOTICE.into());
             }
             if preflight && matches!(inner.workspace_owners.get(&session), Some(WorkspaceOwner::Manual)) {
@@ -1313,7 +1314,7 @@ impl Bridge {
                         }
                         return Err("司空起飞任务排队超时，请检查工作页状态。".into());
                     }
-                    if other.is_err() && report_read {
+                    if other.is_err() && (report_read || reconciling) {
                         if inner.pending.get(&id).is_some_and(|p| p.sent) { break; }
                         inner.pending.remove(&id);
                         return Err(match inner.workspace_owners.get(&session) {
@@ -1583,7 +1584,8 @@ mod tests {
             assert_eq!(tokio::time::timeout(Duration::from_secs(1), tasks).await.unwrap().unwrap_err(), MANUAL_DRAFT_NOTICE);
             assert_eq!(bridge.check_report_workspace(&session).unwrap_err(), MANUAL_DRAFT_NOTICE);
             for job in [json!({"type":"flight-dji-list", "mediaKey":"a"}),
-                json!({"type":"flight-dji-image", "mediaKey":"a"}), json!({"type":"dji-tasks"})] {
+                json!({"type":"flight-dji-image", "mediaKey":"a"}), json!({"type":"dji-tasks"}),
+                json!({"type":"dji-status","eventId":"old","reconcile":true,"submit":false})] {
                 let result = tokio::time::timeout(Duration::from_secs(1), bridge.request(session.clone(), -1, job)).await.unwrap();
                 assert_eq!(result.unwrap_err(), MANUAL_DRAFT_NOTICE);
             }
@@ -1643,7 +1645,8 @@ mod tests {
                 inner.workspace_owners.insert(session.clone(), WorkspaceOwner::Draft { event_id: "active".into() });
             }
             for job in [json!({"type":"flight-dji-list", "mediaKey":"a"}),
-                json!({"type":"flight-dji-image", "mediaKey":"a"}), json!({"type":"dji-tasks"})] {
+                json!({"type":"flight-dji-image", "mediaKey":"a"}), json!({"type":"dji-tasks"}),
+                json!({"type":"dji-status","eventId":"old","reconcile":true,"submit":false})] {
                 let request = bridge.request_inner(session.clone(), -1, job,
                     Uuid::new_v4().to_string(), Duration::from_millis(10));
                 let err = tokio::time::timeout(Duration::from_secs(1), request).await.unwrap().unwrap_err();

@@ -94,7 +94,7 @@ export function localFlightDisplay(event: LocalFlightEvent, current: boolean): {
     completed: ['飞行已结束', '未关联可飞采样任务'],
     flight_error: ['执飞异常', '请到司空核查飞行记录'],
     paused: ['任务暂停', '请到司空核查任务'],
-    uncertain: ['结果待核查', '请到司空核查 · 不自动重试'],
+    uncertain: ['结果待核查', '自动核查司空任务 · 不重复提交'],
     not_flown: ['未起飞 · 司空天气阻飞', '请到司空确认，可切换 Chrome 页面'],
     failed: ['起飞未完成 · 待人工核验', event.source === 'auto' ? '未起飞 · 新小时数据到达后重新判断' : '未起飞 · 可手动重新发起'],
     restricted: ['禁飞时间 · 仅记录', '未执行起飞'],

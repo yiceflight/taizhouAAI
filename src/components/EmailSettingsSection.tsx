@@ -8,6 +8,7 @@ export const EmailSettingsSection = forwardRef<EmailSettingsHandle, { disabled?:
   const [recipients, setRecipients] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
   const [removed, setRemoved] = useState<string[] | null>(null);
+  const [alertRecipient, setAlertRecipient] = useState('');
   const [username, setUsername] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -23,7 +24,7 @@ export const EmailSettingsSection = forwardRef<EmailSettingsHandle, { disabled?:
     setLoading(true); setError('');
     void invoke<EmailSettings>('get_email_settings').then(value => {
       if (!active) return;
-      setSettings(value); setRecipients(value.recipients); setDraft(''); setUsername(value.username);
+      setSettings(value); setRecipients(value.recipients); setDraft(''); setUsername(value.username); setAlertRecipient(value.alertRecipient ?? '');
     }).catch(e => { if (active) setError(String(e)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -43,10 +44,14 @@ export const EmailSettingsSection = forwardRef<EmailSettingsHandle, { disabled?:
     let nextRecipients: string[];
     try { nextRecipients = mergeRecipients(recipients, draft); }
     catch (e) { setError(String(e).replace(/^Error: /, '')); recipientInput.current?.focus(); return false; }
+    const address = alertRecipient.trim();
+    if (address && (address.length > 254 || !/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(address))) {
+      setError('管理员邮箱地址无效，请填写一个邮箱地址。'); return false;
+    }
     lock.current = true; setSaving(true); onBusyChange(true); setError('');
     try {
-      const value = await invoke<EmailSettings>('save_email_settings', { recipients: nextRecipients, username: username.trim(), password: password.current?.value ?? '' });
-      setSettings(value); setRecipients(value.recipients); setDraft(''); setUsername(value.username); setRemoved(null);
+      const value = await invoke<EmailSettings>('save_email_settings', { recipients: nextRecipients, ...(address !== (settings.alertRecipient ?? '') ? { alertRecipient: address } : {}), username: username.trim(), password: password.current?.value ?? '' });
+      setSettings(value); setRecipients(value.recipients); setDraft(''); setUsername(value.username); setAlertRecipient(value.alertRecipient ?? ''); setRemoved(null);
       if (password.current) password.current.value = '';
       dirty.current = false;
       return true;
@@ -87,11 +92,13 @@ export const EmailSettingsSection = forwardRef<EmailSettingsHandle, { disabled?:
             <p className="settings-help" id="report-recipient-help">按回车添加，可粘贴多个邮箱，以逗号、分号或换行分隔。</p>
             {removed && <p className="settings-help" role="status">已移除邮箱。<button type="button" className="text-button" onClick={() => { setRecipients(current => mergeRecipients(current, removed.join(';'))); setRemoved(null); dirty.current = true; }}>撤销</button></p>}
           </div>
+          <label htmlFor="flight-alert-recipient">起飞告警管理员邮箱（选填）<div className="settings-input"><input id="flight-alert-recipient" type="email" maxLength={254} autoComplete="off" placeholder="留空关闭告警邮件" value={alertRecipient} onInput={e => { setAlertRecipient(e.currentTarget.value); dirty.current = true; setError(''); }} /></div></label>
           <label htmlFor="report-sender">发信地址<div className="settings-input"><input ref={usernameInput} id="report-sender" type="email" required value={username} onChange={e => { setUsername(e.target.value); dirty.current = true; }} /></div></label>
           <label htmlFor="report-password">SMTP 密码<div className="settings-input"><input ref={password} id="report-password" type="password" autoComplete="new-password" maxLength={512} placeholder={settings.configured && username.trim() === settings.username ? '已配置，留空保留现有密码' : '请输入此发信地址的 SMTP 密码'} onChange={() => { dirty.current = true; }} /></div></label>
         </div>
+        <p className="settings-help">起飞结果超过 1 小时仍待核查时，系统仅向管理员邮箱发送告警。请同时配置发信地址和 SMTP 密码。</p>
         <p className="settings-help">首次自动生成报告时，仅在钾离子或 PM2.5 超标，或照片中发现高温疑似问题时自动发信。其他报告可在「巡查任务」中手动发送。</p>
-        <p className="settings-help">{settings.configured ? '本机已保存 SMTP 密码。' : '请填写发信地址对应的 SMTP 密码。'} 点击底部“保存设置”一并保存，之后发送报告无需重复填写。接收邮箱留空时不能发送。</p>
+        <p className="settings-help">{settings.configured ? '本机已保存 SMTP 密码。' : '请填写发信地址对应的 SMTP 密码。'} 点击底部“保存设置”一并保存，之后发送报告无需重复填写。报告接收邮箱留空时不能发送报告。</p>
       </>}
       {error && <p className="notice warning" role="alert">{error}</p>}
       {!settings && <button type="button" className="secondary-button" onClick={() => setRevision(value => value + 1)}>重新读取邮件设置</button>}

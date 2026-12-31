@@ -110,7 +110,7 @@ export function createDjiWorkspace(chrome, {
         // the operator opened this form independently of the original event.
         const name = 'flight-entry-' + state.key;
         const entry = (await local.get(name))[name];
-        if (entry?.tabId === tab.id && entry.phase === 'waiting') return manual(tab);
+        if (entry?.phase === 'acquiring' || (entry?.tabId === tab.id && entry.phase === 'waiting')) return manual(tab);
       }
       if (tab || exclusive(state.role)) return { ...state, tab };
       await local.remove(DJI_WORKSPACE);
@@ -161,9 +161,13 @@ export function createDjiWorkspace(chrome, {
       if (role === 'open' || role === 'health') return active ? chrome.tabs.getInGroup(tab.id, true) : tab;
       throw new Error('司空登录已失效，请在现有工作页完成登录后重试');
     }
-    const currentAllowed = (saved.role === 'manual' || role === 'open') && normalPage(previous)
+    // A completed SPA route can differ from the last reader's saved route.
+    // Reuse only known project views, never a draft or an exclusive lease.
+    const recoverView = !exclusive(saved.role) && saved.role !== 'manual' && !saved.key
+      && tab.status === 'complete' && !tab.pendingUrl && normalPage(previous) && normalPage(saved.url);
+    const currentAllowed = recoverView || (saved.role === 'manual' || role === 'open') && normalPage(previous)
       || sameRoute(previous, saved.url) || resumingNavigation || (blank && saved.loading);
-    if (!currentAllowed) throw occupied('当前工作页已被手动切换，请返回原页面、关闭或移出托管分组');
+    if (!currentAllowed) throw occupied('当前工作页与预期不符，请返回原页面、关闭或移出托管分组');
     if (waiting && !sameRoute(saved.url, request.url)) throw occupied('正在加载上一次请求的页面，请稍后重试');
 
     // Report pagination and the current folder are part of its lease.
@@ -179,7 +183,7 @@ export function createDjiWorkspace(chrome, {
       // suspended worker can finish this exact navigation on the next probe.
       await save(state);
       tab = await chrome.tabs.updateInGroup(tab.id, { ...(navigate ? { url } : {}), ...(active ? { active: true } : {}) },
-        candidate => target(candidate) === previous);
+        candidate => target(candidate) === previous && (!recoverView || (!candidate.pendingUrl && candidate.status === 'complete')));
       if (!tab) throw occupied('工作页已移动或切换，请重新核查');
       if (navigate) state.navigationSent = true;
     }
@@ -238,11 +242,12 @@ export function createDjiWorkspace(chrome, {
     throw new Error('司空工作页加载超时，请检查网络后重试');
   }
 
-  async function release(role, key) {
+  async function release(role, key, { expiredDraft = false, reconcile = false } = {}) {
     const state = await current();
     if (!state || state.role !== role || state.key !== key || !exclusive(role)) return false;
     const tab = state.tab;
-    if (tab && (tab.pendingUrl || (role === 'flight' ? tab.url !== PLAN_URL : !normalPage(tab.url)))) return false;
+    const leftDraft = (expiredDraft || reconcile) && role === 'flight' && tab?.status === 'complete' && normalPage(tab.url);
+    if (tab && (tab.pendingUrl || (role === 'flight' ? tab.url !== PLAN_URL && !leftDraft : !normalPage(tab.url)))) return false;
     if (role === 'flight') {
       await local.remove(['flight-' + key, 'flight-seen-' + key]);
     } else await local.remove(reportPrefix + key);
@@ -271,7 +276,7 @@ export function createDjiWorkspace(chrome, {
     return true;
   }
   return { acquire: request => serial(() => acquire(request)), inspect: () => serial(current), waitReady,
-    release: (role, key) => serial(() => release(role, key)),
+    release: (role, key, options) => serial(() => release(role, key, options)),
     protectManual: (role, key, tabId) => serial(() => protectManual(role, key, tabId)),
     retireLegacy: (tabId, accept) => serial(async () => {
       if ((await getState())?.tabId === tabId) return false;

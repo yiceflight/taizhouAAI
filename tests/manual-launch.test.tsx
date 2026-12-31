@@ -32,6 +32,21 @@ const render = async (d: MonitorView, action = vi.fn(async () => true), ready = 
 const click = async (text: string) => { await act(async () => button(text).click()); };
 
 describe('manual launch confirmation', () => {
+  it('explains the queued hour and preserves the original draft warning before resolution', async () => {
+    const d = data();
+    d.flight.event = { id: 'old', observedAt: '2026-12-30 11:00:00', potassium: 2, name: '钾离子超标巡查-20261230-11',
+      status: 'review_pending', draftPhase: 'reviewRequired', error: '无法确认原事件是否已打开草稿', preview: false };
+    d.flight.waitingHour = '2026-12-31 14:00:00';
+    const action = await render(d);
+    const summary = document.querySelector('.drone-status-copy')?.textContent;
+    expect(summary).toContain('2026-12-31 14:00 的超标巡查正在等待');
+    expect(summary).toContain('无法确认原事件是否已打开草稿');
+    expect(summary).toContain('核查 2026-12-30 11:00 的计划');
+    await click('更多 ⋯'); await click('核查后结束任务');
+    expect(document.querySelector('dialog')?.textContent).toContain('符合条件时将自动进入起飞倒计时');
+    expect(button('确认已核查并结束').disabled).toBe(true);
+    expect(action).not.toHaveBeenCalled();
+  });
   it.each(['ready', 'flight_error'] as const)('requires explicit platform review before closing %s and never submits a flight', async status => {
     const d = data();
     d.flight.event = { id: 'review-task', observedAt: '2026-10-11 10:00:00', potassium: 2, name: '待核查任务', status, error: null, preview: false };

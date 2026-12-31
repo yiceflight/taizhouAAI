@@ -1,6 +1,7 @@
 use std::process::Command;
 use tauri::Manager;
 
+mod autostart;
 mod data_reset;
 mod diagnostics;
 
@@ -183,6 +184,10 @@ pub fn run() {
         }));
     }
     if !environment::IS_TEST {
+        builder = builder.plugin(tauri_plugin_autostart::Builder::new()
+            .app_name(&context.config().identifier)
+            .arg(autostart::FLAG)
+            .build());
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
     builder
@@ -213,6 +218,7 @@ pub fn run() {
                 }),
             );
             app.state::<bridge::Bridge>().start(app.handle().clone());
+            autostart::connect_browser(app.handle());
             readiness::start(app.handle().clone());
             flight::initialize(app.handle()).map_err(std::io::Error::other)?;
             monitoring::start(app.handle().clone());
@@ -241,6 +247,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             environment::is_test_environment,
+            autostart::get_autostart,
+            autostart::set_autostart,
             runtime_log::get_runtime_logs,
             diagnostics::record_frontend_error,
             diagnostics::report_diagnostics,

@@ -12,7 +12,7 @@ export function useWorkspace() {
   const [acting, setActing] = useState(false);
   const lock = useRef(false);
   const pendingActions = useRef(0);
-  const autoStartAttempted = useRef(false);
+  const startup = useRef({ failures: 0, retryAt: 0 });
   const [startupReset, setStartupReset] = useState(0);
   const refresh = useCallback(async () => {
     if (!isTauri()) { setPollError('请使用桌面客户端完成插件配置和监测。'); return; }
@@ -48,23 +48,33 @@ export function useWorkspace() {
     if (lock.current && !priority) return false;
     if (!priority) lock.current = true;
     pendingActions.current += 1; setActing(true); setError(''); failedAction.current = null;
-    try { await invoke(command, args); await refresh(); return true; }
-    catch (e) { failedAction.current = { command, eventId: args?.eventId, at: Date.now() }; setError(String(e)); await refresh(); return false; }
-    finally { if (!priority) lock.current = false; pendingActions.current -= 1; setActing(pendingActions.current > 0); }
+    try {
+      await invoke(command, args);
+      if (command === 'start_workspace') startup.current = { failures: 0, retryAt: 0 };
+      await refresh(); return true;
+    } catch (e) {
+      if (command === 'start_workspace') {
+        const delay = [60, 180, 300][Math.min(startup.current.failures++, 2)];
+        startup.current.retryAt = Date.now() + delay * 1000;
+      }
+      failedAction.current = { command, eventId: args?.eventId, at: Date.now() };
+      setError(String(e));
+      await refresh();
+      return false;
+    } finally { if (!priority) lock.current = false; pendingActions.current -= 1; setActing(pendingActions.current > 0); }
   }, [refresh]);
   useEffect(() => {
-    if (!readiness?.ready || readiness.started || readiness.checking || acting || lock.current || autoStartAttempted.current) return;
-    // One automatic attempt per launch. A failed first sync stays visible and
-    // can be retried explicitly, rather than looping on every status poll.
-    autoStartAttempted.current = true;
-    void action('start_workspace');
-  }, [readiness, acting, action, startupReset]);
+    if (!readiness?.pluginReady || !(readiness.monitoringReady ?? readiness.ready) || readiness.started ||
+        monitor?.enabled === false || (readiness.checking && !readiness.monitoringReady) || acting || lock.current || Date.now() < startup.current.retryAt) return;
+    void action('start_workspace', { automatic: true });
+  }, [readiness, monitor?.enabled, acting, action, startupReset]);
   const resetStartup = useCallback(() => {
     // Clearing local data resets the native workspace. Allow the same client
     // session to perform its initial monitoring sync again after that reset.
-    autoStartAttempted.current = false;
+    startup.current = { failures: 0, retryAt: 0 };
     setStartupReset(value => value + 1);
   }, []);
   const dismissError = useCallback(() => { failedAction.current = null; setError(''); }, []);
-  return { dismissError, canDismissError: !!error && !pollError, bridge, readiness, monitor, error: pollError || error, acting, action, refresh, resetStartup };
+  const retryAt = !readiness?.started && monitor?.enabled !== false ? startup.current.retryAt : 0;
+  return { retryAt, dismissError, canDismissError: !!error && !pollError, bridge, readiness, monitor, error: pollError || error, acting, action, refresh, resetStartup };
 }

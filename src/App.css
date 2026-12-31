@@ -738,3 +738,7 @@ h1 { font-size: 18px; font-weight: 650; line-height: 1.4; }
 .route-tree-arrow svg, .route-tree-folder-icon svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .route-tree-folder[aria-expanded="false"] .route-tree-arrow { transform: rotate(-90deg); }
 .route-tree-notice { margin: 4px 8px 8px; color: #756346; font-size: 12px; line-height: 1.5; }
+
+.settings-delay:has(#start-at-login) { grid-template-columns: minmax(0, 1fr) auto; }
+.platform-warning { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.platform-warning .text-button { color: #95520e; font-size: 12px; }

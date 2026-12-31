@@ -1,3 +1,4 @@
+import { AutostartSetting } from './AutostartSetting';
 import { DiagnosticReportSection } from './DiagnosticReportSection';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -39,7 +40,8 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
   const [syncingRoutes, setSyncingRoutes] = useState(false);
   const [routeError, setRouteError] = useState('');
   const [pendingRoute, setPendingRoute] = useState('');
-  const busy = saving || clearing || syncingRoutes || !!pendingRoute || emailBusy || diagnosticBusy;
+  const [startupBusy, setStartupBusy] = useState(false);
+  const busy = startupBusy || saving || clearing || syncingRoutes || !!pendingRoute || emailBusy || diagnosticBusy;
   const [error, setError] = useState('');
   const lock = useRef(false);
   const clearData = async () => {
@@ -89,7 +91,7 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (lock.current) return;
+    if (lock.current || startupBusy) return;
     const next: WorkspaceSettings = { potassiumEnabled: !!potassium.trim(), pm25Enabled: !!pm25.trim(), potassiumThreshold: potassium.trim() ? Number(potassium) : settings.potassiumThreshold, pm25Threshold: pm25.trim() ? Number(pm25) : settings.pm25Threshold, takeoffDelayMinutes: Number(delay), noFlyPeriods: periods, windRouteRules: windRules };
     if (!potassium.trim() && !pm25.trim()) {
       setError("请至少设置一个监测阈值。"); return;
@@ -130,6 +132,7 @@ export function SettingsDialog({ settings, flightReady = false, routes: availabl
           <label htmlFor="potassium-threshold">钾离子 K⁺ 监测与报告阈值<div className="settings-input"><input autoFocus id="potassium-threshold" type="number" step="any" min="0.000001" placeholder="留空则不参与判断" value={potassium} onChange={event => setPotassium(event.target.value)} /><span>μg/m³</span></div></label>
           <label htmlFor="pm25-threshold">PM2.5 监测与报告阈值<div className="settings-input"><input id="pm25-threshold" type="number" step="any" min="0.000001" placeholder="留空则不参与判断" value={pm25} onChange={event => setPm25(event.target.value)} /><span>μg/m³</span></div></label>
         </div></fieldset>
+        <AutostartSetting busy={busy} onBusy={setStartupBusy} />
         <fieldset disabled={busy} className="settings-section"><legend>无人机起飞策略</legend>
           <div className="settings-flight-controls">
           <div className="settings-delay"><div className="settings-delay-copy"><label htmlFor="takeoff-delay">超标后起飞延迟</label><p id="takeoff-delay-help">K⁺ 或 PM2.5 超标后计时；0 表示不延迟，最多 1440 分钟</p></div><div className="settings-input"><input id="takeoff-delay" type="number" min="0" max="1440" step="1" required aria-describedby="takeoff-delay-help" value={delay} onChange={event => setDelay(event.target.value)} /><span>分钟</span></div></div>

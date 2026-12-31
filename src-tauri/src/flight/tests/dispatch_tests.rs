@@ -475,6 +475,17 @@ fn absence_cannot_override_a_platform_receipt_or_a_non_automatic_draft() {
         "checkedBothLists":true,"noSubmissionClaim":true,"planAbsent":true});
     assert!(draft_recovery::verified_absence(&data, &event));
     for key in [
+        "submitted",
+        "clicked",
+        "attemptedAt",
+        "clickedAt",
+        "conflict",
+    ] {
+        let mut conflict = data.clone();
+        conflict[key] = serde_json::json!(true);
+        assert!(!draft_recovery::verified_absence(&conflict, &event));
+    }
+    for key in [
         "eventId",
         "url",
         "name",
@@ -558,5 +569,209 @@ fn lost_receipt_restarts_reconcile_and_resume_only_the_fresh_waiting_hour() {
             assert!(!submitted_for_hour(&db, next).unwrap());
             assert!(observe(&mut db, later, true).unwrap().is_none());
         }
+    }
+}
+
+#[test]
+fn queued_exceedance_rechecks_the_stopped_form_before_three_hours_without_replay() {
+    let mut db = db();
+    let old = "2026-12-31 18:00:00";
+    let new = "2026-12-31 19:00:00";
+    let at = parse(new).unwrap() + Duration::minutes(5);
+    reading_pm25(&db, old, Some(80.));
+    let mut event = observe(&mut db, parse(old).unwrap(), true)
+        .unwrap()
+        .unwrap();
+    event.status = "preparing".into();
+    event.draft_phase = DraftPhase::FormEntered;
+    event.workspace_delayed = true;
+    save(&db, &event).unwrap();
+    reading_pm25(&db, new, Some(85.));
+    assert!(observe(&mut db, at, true).unwrap().is_none());
+    assert!(claim_submission(&db, &mut event, at).unwrap().is_none());
+    assert_eq!(event.draft_phase, DraftPhase::ReviewRequired);
+    assert!(draft_recovery::eligible(&db, &event, at).unwrap());
+    assert!(!draft_recovery::record_absence(&db, &event, at).unwrap());
+    assert!(!draft_recovery::record_absence(&db, &event, at + Duration::seconds(59)).unwrap());
+    assert!(!draft_workspace_releasable(&db, &event.id).unwrap());
+    recover(&db).unwrap();
+    let resumed = at + Duration::minutes(2);
+    assert!(draft_recovery::record_absence(&db, &event, resumed).unwrap());
+    assert!(draft_workspace_releasable(&db, &event.id).unwrap());
+    assert!(auto_handled_for_hour(&db, old).unwrap());
+    let next = observe(&mut db, resumed, true).unwrap().unwrap();
+    assert_eq!(next.source_hour.as_deref(), Some(new));
+    assert_eq!(next.status, "countdown");
+    assert_eq!(next.launch_at, Some(stamp(resumed + Duration::minutes(5))));
+    assert!(!submitted_for_hour(&db, old).unwrap());
+    assert!(!submitted_for_hour(&db, new).unwrap());
+    assert!(observe(&mut db, resumed, true).unwrap().is_none());
+}
+
+#[test]
+fn early_review_rechecks_the_waiting_signal_and_ownership_before_archiving() {
+    for scenario in [
+        "corrected",
+        "paused",
+        "stale queue",
+        "newer",
+        "restricted",
+        "claim",
+        "handled",
+        "owner",
+        "confirmed",
+        "submitted",
+        "active",
+    ] {
+        let mut db = db();
+        let old = "2026-12-31 18:00:00";
+        let new = "2026-12-31 19:00:00";
+        let mut event = pending_draft(&mut db, old);
+        let at = parse(new).unwrap() + Duration::minutes(59);
+        reading_pm25(&db, new, Some(82.));
+        assert!(!draft_recovery::eligible(&db, &event, at).unwrap());
+        assert!(observe(&mut db, at, true).unwrap().is_none());
+        assert!(draft_recovery::eligible(&db, &event, at).unwrap());
+        assert!(!draft_recovery::record_absence(&db, &event, at).unwrap());
+        match scenario {
+            "corrected" => reading_pm25(&db, new, Some(25.)),
+            "paused" => put(&db, "enabled", "false").unwrap(),
+            "stale queue" => put(&db, "flight_waiting_hour", old).unwrap(),
+            "newer" => reading(&db, "2026-12-31 20:00:00", Some(2.)),
+            "restricted" => {
+                let mut settings = crate::settings::read(&db).unwrap();
+                settings.no_fly_periods.push(crate::settings::NoFlyPeriod {
+                    start: "20:00".into(),
+                    end: "21:00".into(),
+                });
+                crate::settings::save_and_reconcile(&db, &settings, at).unwrap();
+            }
+            "claim" => put(&db, &format!("flight_submission:{old}"), &event.id).unwrap(),
+            "handled" => put(&db, &format!("flight_handled:{new}"), "other").unwrap(),
+            "owner" => put(&db, &format!("flight_handled:{old}"), "other").unwrap(),
+            "confirmed" => {
+                event.manual_confirmation = Some(true);
+                save(&db, &event).unwrap();
+            }
+            "submitted" => apply_observation(&db, &event.id, &event.name, "待执行").unwrap(),
+            "active" => apply_observation(&db, &event.id, &event.name, "执行中").unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(
+            !draft_recovery::record_absence(&db, &event, at + Duration::minutes(2)).unwrap(),
+            "{scenario}"
+        );
+        assert_eq!(current(&db).unwrap().unwrap().id, event.id, "{scenario}");
+    }
+}
+
+#[test]
+fn only_explicit_stops_allow_reconciliation_and_the_hour_stays_consumed() {
+    for kind in [
+        "not_dispatched",
+        "not_clicked",
+        "timeout",
+        "conflict",
+        "wrong owner",
+        "click pending",
+    ] {
+        let mut db = db();
+        let old = "2026-12-31 18:00:00";
+        let new = "2026-12-31 19:00:00";
+        let at = parse(new).unwrap() + Duration::minutes(5);
+        reading_pm25(&db, old, Some(80.));
+        let mut event = observe(&mut db, parse(old).unwrap(), true)
+            .unwrap()
+            .unwrap();
+        event.status = "preparing".into();
+        event.draft_phase = DraftPhase::FormEntered;
+        save(&db, &event).unwrap();
+        assert!(
+            claim_submission(&db, &mut event, parse(old).unwrap() + Duration::minutes(6))
+                .unwrap()
+                .is_some()
+        );
+        let mut receipt =
+            serde_json::json!({"eventId":event.id,"status":"not_dispatched","submitted":false});
+        if kind == "not_clicked" || kind == "conflict" {
+            receipt["name"] = serde_json::json!(event.name);
+            receipt["status"] = serde_json::json!("not_clicked");
+        }
+        if kind == "conflict" {
+            receipt["clickedAt"] = serde_json::json!(stamp(at));
+        }
+        let result = if kind == "timeout" {
+            Err("not_clicked".into())
+        } else {
+            Ok(receipt)
+        };
+        apply_submission_result(&db, &event.id, &event.name, result).unwrap();
+        if kind == "wrong owner" {
+            put(&db, &format!("flight_submission:{old}"), "other").unwrap();
+        }
+        if kind == "click pending" {
+            put(&db, "flight_click_until", "123").unwrap();
+        }
+        reading_pm25(&db, new, Some(90.));
+        assert!(observe(&mut db, at, true).unwrap().is_none());
+        let saved = current(&db).unwrap().unwrap();
+        let safe = matches!(kind, "not_dispatched" | "not_clicked");
+        assert_eq!(
+            draft_recovery::eligible(&db, &saved, at).unwrap(),
+            safe,
+            "{kind}"
+        );
+        assert!(!draft_recovery::record_absence(&db, &saved, at).unwrap());
+        recover(&db).unwrap();
+        let later = at + Duration::minutes(2);
+        assert_eq!(
+            draft_recovery::record_absence(&db, &saved, later).unwrap(),
+            safe,
+            "{kind}"
+        );
+        assert!(submitted_for_hour(&db, old).unwrap());
+        assert_eq!(observe(&mut db, later, true).unwrap().is_some(), safe);
+        assert!(!submitted_for_hour(&db, new).unwrap());
+    }
+}
+
+#[test]
+fn restoring_flight_hub_evaluates_only_the_current_signal_once() {
+    for scenario in ["newer", "normal", "expired", "paused", "blocked"] {
+        let mut db = db();
+        let old = "2026-12-31 18:00:00";
+        let new = "2026-12-31 19:00:00";
+        let mut at = parse(new).unwrap() + Duration::minutes(10);
+        let pending = AtomicBool::new(true);
+        reading_pm25(&db, old, Some(80.));
+        if scenario == "blocked" {
+            pending_draft(&mut db, old);
+        }
+        reading_pm25(&db, new, Some(if scenario == "normal" { 10. } else { 90. }));
+        if scenario == "expired" {
+            at += Duration::hours(3);
+        }
+        if scenario == "paused" {
+            put(&db, "enabled", "false").unwrap();
+        }
+        evaluate_pending(&mut db, &pending, at).unwrap();
+        assert!(!pending.load(Ordering::Relaxed));
+        let current_event = current(&db).unwrap();
+        if scenario == "newer" {
+            let event = current_event.unwrap();
+            assert_eq!(event.status, "countdown");
+            assert_eq!(event.source_hour.as_deref(), Some(new));
+            evaluate_pending(&mut db, &pending, at).unwrap();
+            assert_eq!(current(&db).unwrap().unwrap().id, event.id);
+        } else if scenario == "blocked" {
+            assert_eq!(current_event.unwrap().status, "review_pending");
+            assert_eq!(
+                setting(&db, "flight_waiting_hour").unwrap().as_deref(),
+                Some(new)
+            );
+        } else {
+            assert!(current_event.is_none(), "{scenario}");
+        }
+        assert!(!submitted_for_hour(&db, new).unwrap());
     }
 }

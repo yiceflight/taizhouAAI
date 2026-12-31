@@ -8,6 +8,8 @@ use serde_json::Value;
 pub(super) struct Check {
     since: i64,
     claimed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_before_click: Option<String>,
     attempted_at: Option<i64>,
     clicked_at: Option<i64>,
     dock_online: Option<bool>,
@@ -19,6 +21,19 @@ pub(super) struct Check {
     next_alert_at: i64,
 }
 impl Check {
+    pub(super) fn stopped(&mut self, receipt: &str) {
+        self.stopped_before_click = Some(receipt.into());
+    }
+
+    pub(super) fn confirmed_stop(&self) -> bool {
+        matches!(self.stopped_before_click.as_deref(), Some("not_dispatched" | "not_clicked"))
+            && self.claimed_at.is_some()
+            && self.attempted_at.is_none()
+            && self.clicked_at.is_none()
+            && self.task_id.is_none()
+            && !self.conflict
+    }
+
     pub(super) fn claimed(at: i64) -> Self {
         Self {
             since: at,
@@ -61,23 +76,43 @@ pub(super) fn age(event: &Event, at: i64) -> i64 {
         .as_ref()
         .map_or(0, |c| at.saturating_sub(c.since).max(0))
 }
+const NORMAL_INTERVAL_MS: i64 = 120_000;
 fn interval(event: &Event, at: i64) -> i64 {
     if pending(event) && age(event, at) < 300_000 {
         30_000
     } else {
-        120_000
+        NORMAL_INTERVAL_MS
     }
+}
+#[derive(PartialEq)]
+enum PollTarget {
+    Background,
+    Submission(String),
+    Draft(String),
 }
 #[derive(Default)]
 pub(super) struct Cadence {
-    last: Option<(Option<String>, i64)>,
+    last: Option<(PollTarget, i64)>,
 }
 impl Cadence {
-    fn poll(&mut self, event: Option<&Event>, at: i64) -> bool {
-        let active = event.filter(|e| pending(e));
-        let key = active.map(|e| e.id.clone());
+    pub(super) fn next_draft_check(&self, event: &Event, at: i64) -> i64 {
+        match &self.last {
+            Some((PollTarget::Draft(id), last)) if id == &event.id && *last <= at => {
+                last + NORMAL_INTERVAL_MS
+            }
+            _ => at,
+        }
+    }
+    fn poll(&mut self, event: Option<&Event>, review_draft: bool, at: i64) -> bool {
+        // Start a new check immediately when a waiting hour supersedes a draft.
+        // A transition to a real submission must also start its own cadence.
+        let key = match event {
+            Some(e) if pending(e) => PollTarget::Submission(e.id.clone()),
+            Some(e) if review_draft => PollTarget::Draft(e.id.clone()),
+            _ => PollTarget::Background,
+        };
         if let Some((previous, last)) = &self.last {
-            let period = active.map_or(120_000, |e| interval(e, *last));
+            let period = event.map_or(NORMAL_INTERVAL_MS, |e| interval(e, *last));
             if *previous == key && (0..period).contains(&at.saturating_sub(*last)) {
                 return false;
             }
@@ -85,12 +120,20 @@ impl Cadence {
         self.last = Some((key, at));
         true
     }
-    pub(super) fn due(&mut self, app: &tauri::AppHandle) -> bool {
+    pub(super) fn due(app: &tauri::AppHandle) -> bool {
         let Ok(_access) = crate::data_reset::access(app) else {
             return false;
         };
-        let event = database(app).and_then(|db| current(&db)).ok().flatten();
-        self.poll(event.as_ref(), chrono::Utc::now().timestamp_millis())
+        let Ok(db) = database(app) else { return false };
+        let event = current(&db).ok().flatten();
+        let review = event
+            .as_ref()
+            .is_some_and(|e| draft_recovery::eligible(&db, e, now()).unwrap_or(false));
+        app.state::<Flight>().cadence.lock().unwrap().poll(
+            event.as_ref(),
+            review,
+            chrono::Utc::now().timestamp_millis(),
+        )
     }
 }
 
@@ -360,18 +403,32 @@ mod tests {
     fn cadence_is_per_submission_and_does_not_speed_up_other_background_reads() {
         let (_, mut e, at) = fixture();
         let mut cadence = Cadence::default();
-        assert!(cadence.poll(None, at - 1));
+        assert!(cadence.poll(None, false, at - 1));
         for i in 0..=10 {
-            assert!(cadence.poll(Some(&e), at + i * 30000));
-            assert!(!cadence.poll(Some(&e), at + i * 30000 + 29999));
+            assert!(cadence.poll(Some(&e), false, at + i * 30000));
+            assert!(!cadence.poll(Some(&e), false, at + i * 30000 + 29999));
         }
-        assert!(!cadence.poll(Some(&e), at + 419999));
-        assert!(cadence.poll(Some(&e), at + 420000));
+        assert!(!cadence.poll(Some(&e), false, at + 419999));
+        assert!(cadence.poll(Some(&e), false, at + 420000));
         e.status = "flying".into();
         assert!(!alert_due(&e, at + 3600000));
-        assert!(cadence.poll(Some(&e), at + 421000));
-        assert!(!cadence.poll(None, at + 451000));
-        assert!(cadence.poll(None, at + 541000));
+        assert!(cadence.poll(Some(&e), false, at + 421000));
+        assert!(!cadence.poll(None, false, at + 451000));
+        assert!(cadence.poll(None, false, at + 541000));
+    }
+    #[test]
+    fn draft_review_starts_on_transition_and_reports_the_next_real_poll() {
+        let (_, mut e, at) = fixture();
+        e.status = "review_pending".into();
+        let mut cadence = Cadence::default();
+        assert!(cadence.poll(Some(&e), false, at - 5000));
+        assert_eq!(cadence.next_draft_check(&e, at), at);
+        assert!(cadence.poll(Some(&e), true, at));
+        assert_eq!(cadence.next_draft_check(&e, at + 5000), at + 120000);
+        assert!(!cadence.poll(Some(&e), true, at + 119999));
+        assert!(cadence.poll(Some(&e), true, at + 120000));
+        e.status = "submitted".into();
+        assert!(cadence.poll(Some(&e), false, at + 125000));
     }
     #[test]
     fn month_of_misses_and_restarts_never_frees_or_replays_an_uncertain_submission() {

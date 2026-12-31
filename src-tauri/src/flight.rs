@@ -1,6 +1,7 @@
 pub(crate) mod hourly_log;
 mod dispatch;
 mod draft_recovery;
+pub(crate) mod health;
 mod submission_recovery;
 pub(crate) use dispatch::authorize_dispatch;
 use dispatch::{claim_submission, fresh_readings, latest_trigger, TriggerReading};
@@ -26,6 +27,9 @@ static STARTED_AT: std::sync::LazyLock<i64> =
 #[derive(Default)]
 pub struct Flight {
     busy: Arc<AtomicBool>,
+    cadence: Mutex<submission_recovery::Cadence>,
+    scheduler_at: std::sync::atomic::AtomicI64,
+    evaluation_deferred: AtomicBool,
     status_checks: Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) gate: Mutex<()>,
 }
@@ -87,6 +91,8 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft_absent_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_wait_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     submission_check: Option<submission_recovery::Check>,
     #[serde(default)]
     weather_override_confirmed_at: Option<i64>,
@@ -131,6 +137,7 @@ pub struct View {
     attempt_limit: u32,
     manual_hour_submitted: bool,
     waiting_hour: Option<String>,
+    next_draft_check_at: Option<i64>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -327,6 +334,18 @@ fn replace_current(tx: &rusqlite::Transaction<'_>, event: &Event) -> Result<(), 
     }
     save(tx, event)
 }
+impl Flight {
+    pub(crate) fn monitor_view(&self, db: &Connection) -> Result<View, String> {
+        let mut result = view(db)?;
+        if let Some(event) = &result.event {
+            if draft_recovery::eligible(db, event, now())? {
+                result.next_draft_check_at = Some(self.cadence.lock().unwrap()
+                    .next_draft_check(event, chrono::Utc::now().timestamp_millis()));
+            }
+        }
+        Ok(result)
+    }
+}
 pub fn view(db: &Connection) -> Result<View, String> {
     reconcile_restriction(db, &crate::settings::read(db)?, now())?;
     let mut stmt = db.prepare("SELECT value FROM monitor_settings AS records WHERE (key LIKE 'flight_history:%' OR key LIKE 'flight_restricted:%') AND NOT EXISTS (SELECT 1 FROM monitor_settings AS hidden WHERE hidden.key = 'flight_task_hidden:' || json_extract(records.value, '$.id')) ORDER BY json_extract(value, '$.observedAt') DESC LIMIT 30").map_err(|e| e.to_string())?;
@@ -361,6 +380,7 @@ pub fn view(db: &Connection) -> Result<View, String> {
         routes_synced_at: setting(db, "flight_routes_synced_at")?.and_then(|value| value.parse().ok()),
         attempt_limit: AUTOMATIC_ATTEMPTS,
         waiting_hour: setting(db, "flight_waiting_hour")?.filter(|hour| !hour.is_empty()),
+        next_draft_check_at: None,
         manual_hour_submitted: submitted_for_hour(db, &dispatch::manual_hour(db, now())?)?,
     })
 }
@@ -688,6 +708,7 @@ fn new_event(time: String, potassium: Option<f64>, preview: bool) -> Event {
         status_check_error: None,
         status_checked_at: None,
         draft_absent_at: None,
+        draft_wait_detail: None,
         submission_check: None,
         weather_override_confirmed_at: None,
         weather_checks: Vec::new(),
@@ -1068,11 +1089,15 @@ fn apply_submission_result(
     // On an ambiguous timeout the renderer may still be running. Its absolute
     // deadline remains in effect across disconnects and restarts.
     match result {
-        Ok(data) if data["eventId"] == id && data["submitted"] == false &&
-            (data["status"] == "not_dispatched" || (data["status"] == "not_clicked" && data["name"] == name)) => {
+        Ok(data) if data["eventId"] == id && data["submitted"] == false
+            && draft_recovery::no_click_evidence(&data)
+            && ((data["status"] == "not_dispatched" && (data.get("name").is_none() || data["name"] == name))
+                || (data["status"] == "not_clicked" && data["name"] == name)) => {
             put(db, "flight_click_until", "0")?;
-            // A verified draft may still be open. Preserve the hour claim and
-            // require inspection instead of silently sending the same plan later.
+            // A missing receipt or an error string must never authorize cleanup.
+            if let Some(check) = &mut event.submission_check {
+                check.stopped(data["status"].as_str().unwrap_or_default());
+            }
             require_draft_review(&mut event, data["detail"].as_str().unwrap_or("提交请求未派发，请核查原草稿。").to_owned());
         }
         Ok(data)
@@ -1122,6 +1147,7 @@ pub async fn after_sync(app: &tauri::AppHandle) -> Result<(), String> {
         let state = app.state::<Flight>();
         let _gate = state.gate.lock().unwrap();
         let db = database(app)?;
+        state.evaluation_deferred.store(true, Ordering::Relaxed);
         reconcile_saved_draft(&db)?;
         let settings = crate::settings::read(&db)?;
         let readings = fresh_readings(&db, &settings, now())?;
@@ -1141,7 +1167,7 @@ pub async fn after_sync(app: &tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<Flight>();
     let _gate = state.gate.lock().unwrap();
     let mut db = database(app)?;
-    let event = observe_with_weather(&mut db, now(), None)?;
+    let event = evaluate_pending(&mut db, &state.evaluation_deferred, now())?;
     let waiting_hour = setting(&db, "flight_waiting_hour")?.filter(|hour| !hour.is_empty());
     let blocker = if waiting_hour.is_some() { current(&db)?.filter(|e| !terminal(e)) } else { None };
     crate::runtime_log::record(
@@ -1460,6 +1486,11 @@ fn claim_retry(
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(retry))
 }
+fn evaluate_pending(db: &mut Connection, deferred: &AtomicBool, at: chrono::NaiveDateTime) -> Result<Option<Event>, String> {
+    let event = observe_with_weather(db, at, None)?;
+    deferred.store(false, Ordering::Relaxed);
+    Ok(event)
+}
 async fn tick(app: &tauri::AppHandle) -> Result<(), String> {
     let _access = crate::data_reset::access(&app)?;
     let state = app.state::<Flight>();
@@ -1470,11 +1501,15 @@ async fn tick(app: &tauri::AppHandle) -> Result<(), String> {
     let pending = {
         let _gate = state.gate.lock().unwrap();
         let mut db = database(app)?;
-        if setting(&db, "flight_waiting_hour")?.is_some_and(|h| !h.is_empty())
-            && current(&db)?.as_ref().is_none_or(terminal)
-            && app.state::<crate::readiness::Readiness>().started.load(Ordering::SeqCst)
-            && setting(&db, "enabled")?.as_deref() != Some("false") && crate::readiness::require_flight(app).is_ok() {
-            observe_with_weather(&mut db, now(), None)?;
+        let deferred = state.evaluation_deferred.load(Ordering::Relaxed);
+        let released = setting(&db, "flight_waiting_hour")?.is_some_and(|h| !h.is_empty())
+            && current(&db)?.as_ref().is_none_or(terminal);
+        if (deferred || released) && setting(&db, "enabled")?.as_deref() != Some("false")
+            && crate::readiness::require_flight(app).is_ok()
+            && (!deferred || crate::readiness::require_monitoring(app, true).is_ok()) {
+            // Only the need for evaluation survives an outage. Never replay a
+            // saved trigger, route, countdown or click when FlightHub returns.
+            evaluate_pending(&mut db, &state.evaluation_deferred, now())?;
         }
         claim_due(&db, chrono::Utc::now().timestamp_millis(), *STARTED_AT)?
     };
@@ -1582,6 +1617,7 @@ fn apply_observation(db: &Connection, id: &str, name: &str, status: &str) -> Res
     event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
     event.status_check_error = None;
     event.draft_absent_at = None;
+    event.draft_wait_detail = None;
     match status {
         "执行中" => {
             event.status = "flying".into();
@@ -1665,6 +1701,8 @@ pub(crate) fn reconcile_ended_tasks(db: &Connection, tasks: &[crate::flight_repo
     }
     event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
     event.status_check_error = None;
+    event.draft_wait_detail = None;
+    event.draft_absent_at = None;
     archive_platform_outcome(db, &mut event, &task.status, task.partial_reason.as_deref())
 }
 
@@ -1763,6 +1801,7 @@ fn record_check_error(db: &Connection, id: &str, name: &str, message: &str) -> R
     }
     event.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
     event.draft_absent_at = None;
+    event.draft_wait_detail = None;
     if matches!(event.status.as_str(), "review_pending" | "ready" | "uncertain") && is_confirmed_weather_block(message)
     {
         return record_weather_block(db, &mut event, message);
@@ -1831,10 +1870,10 @@ async fn watch(app: &tauri::AppHandle, expected_id: Option<&str>) -> Result<(), 
         let Some(latest) = current(&database(app)?)?.filter(|e| e.id == event.id && e.name == event.name && trackable(e)) else { return Ok(()); };
         latest
     };
-    let expired_draft = event.status == "review_pending" && draft_recovery::eligible(&database(app)?, &event, now())?;
+    let review_draft = event.status == "review_pending" && draft_recovery::eligible(&database(app)?, &event, now())?;
     let result = app
         .state::<Bridge>()
-        .flight_status(&event.id, &event.name, expired_draft, submission_recovery::lookup_page(&event),
+        .flight_status(&event.id, &event.name, review_draft, submission_recovery::lookup_page(&event),
             submission_recovery::age(&event, chrono::Utc::now().timestamp_millis()) >= 1_800_000)
         .await;
     let _gate = state.gate.lock().unwrap();
@@ -1853,10 +1892,13 @@ async fn watch(app: &tauri::AppHandle, expected_id: Option<&str>) -> Result<(), 
             }
         }
     }
-    if result.as_ref().is_ok_and(|data| is_draft_wait(data, &event)) {
+    if let Some(wait) = result.as_ref().ok().filter(|data| is_draft_wait(data, &event)) {
         if let Some(mut latest) = current(&db)?.filter(|e| e.id == event.id && trackable(e)) {
             latest.status_check_error = None;
             latest.draft_absent_at = None;
+            // The extension also uses the expiry path for a superseded, still-fresh hour.
+            latest.draft_wait_detail = wait["detail"].as_str().map(|s| s.chars().take(180).collect::<String>()
+                .replace("已退出过期的自动草稿", "已退出旧小时的自动草稿"));
             latest.status_checked_at = Some(chrono::Utc::now().timestamp_millis());
             save(&db, &latest)?;
         }
@@ -1892,10 +1934,10 @@ async fn watch(app: &tauri::AppHandle, expected_id: Option<&str>) -> Result<(), 
                     apply_flight_time(&db, &event.id, &event.name, &result)?;
                 }
                 Ok(())
-            } else if expired_draft && draft_recovery::verified_absence(&result, &event) {
+            } else if review_draft && draft_recovery::verified_absence(&result, &event) {
                 if draft_recovery::record_absence(&db, &event, now())? {
                     crate::runtime_log::record(app, "info", "flight", "flight.draft_archived",
-                        "过期自动草稿未提交，司空两次核查均未找到原计划，已结束本地处理",
+                        "旧小时自动草稿未提交，司空两次核查均未找到原计划，已结束本地处理",
                         serde_json::json!({"eventId":event.id,"name":event.name,"sourceHour":event.source_hour}));
                 }
                 Ok(())
@@ -1936,11 +1978,16 @@ pub async fn refresh_flight_status(app: tauri::AppHandle, event_id: String) -> R
 }
 pub fn start(app: tauri::AppHandle) {
     submission_recovery::start_alerts(app.clone());
+    app.state::<Flight>().scheduler_at.store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+    health::start(app.clone());
     let scheduler = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut last_error = None;
         loop {
             let error = tick(&scheduler).await.err();
+            if error.is_none() {
+                scheduler.state::<Flight>().scheduler_at.store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+            }
             if error != last_error {
                 crate::runtime_log::record(
                     &scheduler,
@@ -1961,9 +2008,8 @@ pub fn start(app: tauri::AppHandle) {
     });
     tauri::async_runtime::spawn(async move {
         let last_error = Arc::new(Mutex::new(None));
-        let mut cadence = submission_recovery::Cadence::default();
         loop {
-            if !cadence.due(&app) {
+            if !submission_recovery::Cadence::due(&app) {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 continue;
             }

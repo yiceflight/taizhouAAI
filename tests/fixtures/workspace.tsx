@@ -15,10 +15,12 @@ let started = scenario === 'normal';
 const tabs = targetSites.map((s,i) => ({session:'fixture',id:i+1,title:s.name,url:s.url,status:'complete'}));
 const getReadiness = () => ({
   pluginReady: scenario !== 'missing', pluginMessage: scenario === 'missing' ? '尚未连接插件。请安装或启用插件，并保持 Chrome 运行。' : '插件已连接，版本兼容', checking: false, started,
+  monitoringReady: scenario !== 'missing', flightReady: !['missing','login'].includes(scenario), reportReady: !['missing','login'].includes(scenario),
   ready: !['missing','login'].includes(scenario),
   sites: targetSites.map((s,i) => ({id:s.id,state:scenario === 'missing' ? 'blocked' : scenario === 'login' && i === 1 ? 'login_required' : 'ready',message:scenario === 'login' && i === 1 ? '登录已过期，请重新登录司空' : '登录有效，业务接口可读取',checkedAt:'2026-09-22 18:00:00',session:'fixture',tabId:i+1,url:s.url})),
 });
 let enabled = true;
+let autostart = false;
 let flightEvent: any = null;
 let flightRecords: any[] = [];
 const fixtureRoutes = [{ routeId: 'fixture-north', name: '北侧巡查航线 · 模拟' }, { routeId: 'fixture-southeast', name: '东南侧巡查航线 · 模拟' }];
@@ -42,6 +44,8 @@ mockIPC(async (command, payload) => {
   };
   if(command==='get_bridge_status')return {connected:scenario!=='missing',clients:scenario==='missing'?0:1,versions:[bridgeConfig.minimumExtensionVersion],tabs,error:null};
   if(command==='get_readiness'||command==='check_readiness')return getReadiness();
+  if(command==='get_autostart')return autostart;
+  if(command==='set_autostart')return autostart=!!payload?.enabled;
   if(command==='get_monitoring')return getMonitor();
   if(command==='get_email_settings')return emailSettings;
   if(command==='save_email_settings'){emailSettings={recipients:payload?.recipients as string[],username:String(payload?.username??'').trim(),configured:true};return emailSettings;}
@@ -61,7 +65,7 @@ mockIPC(async (command, payload) => {
   if(command==='plugin:app|version')return '0.2.0';
   if(command==='list_reports')return [];
   if(command==='list_flight_reports')return [{id:'fixture-report',title:'场景示例 · 周山河巡飞',createdAt:Date.now()-3600000,photoCount:2,pointCount:1246,warning:'PM2.5 全部为 0，请核查传感器'}];
-  if(command==='start_workspace'){if(!getReadiness().ready)throw Error('网站未通过验证'); started=true;return;}
+  if(command==='start_workspace'){if(!getReadiness().monitoringReady)throw Error('网站未通过验证'); started=true;return;}
   if(command==='set_monitoring_enabled'){enabled=!!payload?.enabled;return;}
   if(command==='list_flight_missions')return {missions:[{missionId:1,missionName:'示例已结束任务',startTime:Date.now()-7200000,endTime:Date.now()-3600000,geoLocation:'泰州'}],total:1};
   if(command==='open_business_site')return;

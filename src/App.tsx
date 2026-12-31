@@ -17,7 +17,7 @@ const pages: { id: Page; label: string }[] = [
   { id: 'logs', label: '运行日志' },
 ];
 export default function App() {
-  const { bridge, readiness, monitor, error, acting, action, refresh, resetStartup, dismissError, canDismissError } = useWorkspace();
+  const { bridge, readiness, monitor, error, acting, action, refresh, retryAt, resetStartup, dismissError, canDismissError } = useWorkspace();
   const [page, setPage] = useState<Page>('monitoring');
   const [flightUnread, setFlightUnread] = useState(false);
   const [siteMessage, setSiteMessage] = useState('');
@@ -73,6 +73,9 @@ export default function App() {
     {settingsOpen && monitor && <SettingsDialog settings={monitor.settings} flightReady={flightReady && started} routes={monitor.flight.routes} selectedRoute={monitor.flight.selectedRoute} routesSyncedAt={monitor.flight.routesSyncedAt} diagnosticTabs={tabs.map(tab => ({ id: tab.id, url: tab.url, status: tab.status, session: tab.session, purpose: tab.purpose }))} diagnosticVersion={bridge?.versions.join(', ')} onClose={() => setSettingsOpen(false)} onDataCleared={handleDataCleared} onRoutesChanged={refresh} onSaved={async () => { await refresh(); setSettingsSaved(true); }} />}
     {settingsSaved && <div className="save-message" role="status" aria-live="polite" aria-atomic="true"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="currentColor" /><path d="m6 10 2.5 2.5L14 7" fill="none" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>设置已保存</div>}
     <main ref={content} className="workspace-content">
+      {!!monitor?.healthIssues?.length && <div className="notice warning" role="status"><strong>持续异常</strong> {monitor.healthIssues.join('。')}。</div>}
+      {!!retryAt && !acting && <div className="notice" role="status">{retryAt > Date.now() ? '首批监测数据读取失败，预计于 ' + new Date(retryAt).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间）重试。' : '等待监测条件恢复后自动重试。'}</div>}
+      {monitor?.enabled === false && <div className="notice warning">监测已暂停。<button className="text-button" disabled={acting || !monitoringReady} onClick={() => void action('start_workspace')}>恢复监测</button></div>}
       {pendingDjiLinks.length > 0 && <div className="notice" role="status">正在等待司空工作页打开链接。</div>}
       {(error || siteMessage) && <div className="notice warning" role="alert">{error || siteMessage}{canDismissError && <button className="text-button" onClick={dismissError}>关闭提示</button>}{error && monitoringReady && !started && <button className="text-button startup-retry" disabled={acting || readiness?.checking} onClick={() => void start()}>重新读取数据</button>}</div>}
       <section id="panel-monitoring" role="tabpanel" aria-labelledby="tab-monitoring" hidden={page !== 'monitoring'}><MonitoringPanel {...operationProps} onFlight={() => setPage('flight')} /></section>

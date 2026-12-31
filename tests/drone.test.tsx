@@ -86,6 +86,7 @@ describe('drone task display',()=>{
     const d = data();
     d.flight.event = { ...event('review_pending'), draftPhase: 'reviewRequired', draftAbsentAt: now };
     d.flight.waitingHour = '2026-12-31 14:00:00';
+    d.flight.nextDraftCheckAt = now + 120000;
     const doc = render(d);
     const status = doc.querySelector('.drone-status-copy')?.textContent;
     expect(status).toContain('等待自动复核');
@@ -93,6 +94,26 @@ describe('drone task display',()=>{
     expect(status).toContain('自动归档');
     expect(status).not.toContain('核查后结束任务');
     expect(button(doc, '立即执行任务')).toBeUndefined();
+  });
+
+  it('shows the queued hour, actual scheduled poll and blocked checks without directing routine manual closure', () => {
+    const d = data();
+    const at = Date.parse('2026-12-31T19:05:00+08:00');
+    d.flight.event = { ...event('review_pending'), draftPhase: 'reviewRequired', observedAt: '2026-12-31 18:00:00', error: '已停止提交，请核查原计划草稿。' };
+    d.flight.waitingHour = '2026-12-31 19:00:00';
+    d.flight.nextDraftCheckAt = at;
+    expect(flightSummary(d, true, at).detail).toContain('即将自动核查');
+    d.flight.nextDraftCheckAt = at + 120000;
+    const summary = flightSummary(d, true, at);
+    expect(summary.title).toContain('自动核查');
+    for (const label of ['18:00', '19:00', '19:07:00', '连续两次']) expect(summary.detail).toContain(label);
+    expect(summary.detail).not.toContain('核查后结束任务');
+    d.flight.event.draftWaitDetail = '当前司空页面保留着其他草稿';
+    expect(flightSummary(d, true, at).detail).toContain('保留着其他草稿');
+    d.flight.event.statusCheckError = '未能读取司空列表';
+    expect(flightSummary(d, true, at).detail).toContain('未能读取司空列表');
+    d.flight.nextDraftCheckAt = null;
+    expect(flightSummary(d, true, at).detail).toContain('核查后结束任务');
   });
 
   it.each([false, true])('shows the lost draft receipt during review, preview %s', preview => {

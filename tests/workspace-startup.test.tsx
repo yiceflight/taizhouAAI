@@ -67,15 +67,37 @@ describe('automatic workspace startup', () => {
     expect(start).toHaveBeenCalledTimes(1);
   });
 
-  it('waits for all platforms before starting hourly monitoring', async () => {
+  it('starts hourly monitoring without waiting for DJI and Airins', async () => {
     state = { ...state, monitoringReady: true, flightReady: false, reportReady: false, ready: false };
     await mount();
-    expect(start).not.toHaveBeenCalled();
-    expect(current.readiness?.started).toBe(false);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(current.readiness?.started).toBe(true);
     state = { ...state, ready: true, flightReady: true, reportReady: true };
     await tick();
     expect(start).toHaveBeenCalledTimes(1);
     expect(current.readiness?.started).toBe(true);
+  });
+
+  it('retries a failed initial sync after 1, 3 and 5 minutes without a busy loop', async () => {
+    state = { ...state, monitoringReady: true };
+    start.mockRejectedValueOnce('offline').mockRejectedValueOnce('offline').mockRejectedValueOnce('offline');
+    await mount();
+    for (const [index, minutes] of [1, 3, 5].entries()) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(minutes * 60000 - 2000); });
+      expect(start).toHaveBeenCalledTimes(index + 1);
+      await tick();
+    }
+    expect(start).toHaveBeenCalledTimes(4);
+    expect(current.error).toBe('');
+    expect(current.readiness?.started).toBe(true);
+  });
+
+  it('respects a persistent pause across reloads', async () => {
+    state = { ...state, monitoringReady: true };
+    ipc.invoke.mockImplementation(async (cmd: string) => cmd === 'get_monitoring' ? { enabled: false }
+      : cmd === 'get_readiness' ? state : cmd === 'start_workspace' ? start() : null);
+    await mount(); await tick();
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('does not duplicate a slow initial sync across status polls', async () => {

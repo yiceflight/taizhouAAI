@@ -157,6 +157,10 @@ fn receipt(db: &Connection, event: &Event, at: Option<i64>) -> Result<(), String
     }
     if let Some(error) = &event.status_check_error {
         details.push(format!("状态核查：{error}"));
+    } else if let Some(waiting) = &event.draft_wait_detail {
+        details.push(format!("草稿核查：{waiting}"));
+    } else if event.draft_absent_at.is_some() && event.resolved_at.is_none() {
+        details.push("首次完整核查未找到原计划，等待复核".into());
     }
     append(
         db,

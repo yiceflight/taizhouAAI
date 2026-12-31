@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tauri::Manager;
 
 pub const MIN_VERSION: &str = env!("BRIDGE_MIN_EXTENSION_VERSION");
-const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const SITES: [(&str, &str); 3] = [
     ("map", "http://61.155.4.60:18080"),
     ("dji", "https://fh.dji.com"),
@@ -40,15 +40,13 @@ pub struct SiteReadiness {
     sites: Mutex<Vec<Cached>>,
     checking: AtomicBool,
     site_locks: [tokio::sync::Mutex<()>; 3],
-    site_open_attempted: [AtomicBool; 3],
+    last_open: [Mutex<Option<Instant>>; 3],
     pub started: AtomicBool,
 }
 impl SiteReadiness {
     pub(crate) fn reset_workspace(&self) {
         self.started.store(false, Ordering::SeqCst);
-        self.site_open_attempted
-            .iter()
-            .for_each(|attempted| attempted.store(false, Ordering::SeqCst));
+        for last in &self.last_open { *last.lock().unwrap() = None; }
     }
 
     pub(crate) fn business_receipt(
@@ -88,7 +86,11 @@ impl SiteReadiness {
             .iter()
             .position(|(site, _)| *site == id)
             .is_some_and(|index| {
-                missing && !self.site_open_attempted[index].swap(true, Ordering::SeqCst)
+                if !missing { return false; }
+                let mut last = self.last_open[index].lock().unwrap();
+                if last.is_some_and(|at| at.elapsed() < Duration::from_secs(300)) { return false; }
+                *last = Some(Instant::now());
+                true
             })
     }
     fn retry_missing_sites(&self, snapshot: &crate::bridge::BridgeStatus) {
@@ -98,7 +100,7 @@ impl SiteReadiness {
                 .iter()
                 .any(|t| same_origin(&t.tab.url, origin))
             {
-                self.site_open_attempted[index].store(false, Ordering::SeqCst);
+                *self.last_open[index].lock().unwrap() = None;
             }
         }
     }
@@ -518,8 +520,7 @@ async fn check_site(
     } else if has_tab {
         empty(id, "unchecked", "网站正在加载，完成后自动验证")
     } else {
-        // Keep a failed background-open attempt actionable across automatic
-        // rechecks; only an explicit retry or a newly opened tab replaces it.
+        // Preserve the actionable failure during the automatic reopen cooldown.
         state
             .sites
             .lock()
@@ -584,7 +585,7 @@ pub async fn check_readiness(app: tauri::AppHandle) -> Result<View, String> {
     Ok(view(&app))
 }
 #[tauri::command]
-pub async fn start_workspace(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn start_workspace(app: tauri::AppHandle, automatic: Option<bool>) -> Result<(), String> {
     crate::runtime_log::record(
         &app,
         "info",
@@ -593,7 +594,7 @@ pub async fn start_workspace(app: tauri::AppHandle) -> Result<(), String> {
         "开始启动监测工作台",
         serde_json::json!({}),
     );
-    let result = start_workspace_inner(&app).await;
+    let result = start_workspace_inner(&app, automatic.unwrap_or(false)).await;
     crate::runtime_log::record(
         &app,
         if result.is_ok() { "info" } else { "error" },
@@ -608,13 +609,25 @@ pub async fn start_workspace(app: tauri::AppHandle) -> Result<(), String> {
     );
     result
 }
-async fn start_workspace_inner(app: &tauri::AppHandle) -> Result<(), String> {
+async fn start_workspace_inner(app: &tauri::AppHandle, automatic: bool) -> Result<(), String> {
     let _access = crate::data_reset::access(&app)?;
     require_monitoring(app, false)?;
+    let check_pause = || -> Result<(), String> {
+        let db = crate::monitoring::database(app)?;
+        if crate::monitoring::setting(&db, "enabled")?.as_deref() == Some("false") {
+            return Err("监测已暂停。".into());
+        }
+        Ok(())
+    };
+    if automatic { check_pause()?; }
     // First read cannot trigger an automatic flight preparation.
     crate::monitoring::verify_first_sync(app).await?;
     require_monitoring(app, false)?;
-    crate::monitoring::set_monitoring_enabled(app.clone(), true)?;
+    if automatic {
+        check_pause()?;
+    } else {
+        crate::monitoring::set_monitoring_enabled(app.clone(), true)?;
+    }
     app.state::<Readiness>()
         .started
         .store(true, Ordering::SeqCst);
@@ -699,6 +712,15 @@ mod tests {
             assert!(!state.reserve_site_open(id, true));
         }
         assert!(!state.reserve_site_open("unknown", true));
+    }
+    #[test]
+    fn missing_tab_can_reopen_after_cooldown_but_never_replaces_an_existing_page() {
+        let state = Readiness::default();
+        assert!(state.reserve_site_open("map", true));
+        assert!(!state.reserve_site_open("map", true));
+        *state.last_open[0].lock().unwrap() = Some(Instant::now() - Duration::from_secs(301));
+        assert!(!state.reserve_site_open("map", false));
+        assert!(state.reserve_site_open("map", true));
     }
     #[test]
     fn manual_retry_only_resets_attempts_for_missing_sites() {

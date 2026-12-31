@@ -29,9 +29,9 @@ export function submissionProgress(check: SubmissionCheck, now: number) {
   const phase = minutes < 5 ? '每 30 秒核查一次' : minutes < 30 ? '每 2 分钟核查一次' : '每 2 分钟复核任务和机场状态';
   return [phase, minutes >= 60 && (alert || '正在检查告警配置'), '不会重复起飞'].filter(Boolean).join(' · ');
 }
-export type FlightEvent = { id: string; observedAt: string; sourceHour?: string | null; potassium: number | null; pm25?: number | null; route?: string | null; name: string; status: 'countdown' | 'preparing' | 'review_pending' | 'ready' | 'submitting' | 'submitted' | 'uncertain' | 'flying' | 'paused' | 'completed' | 'flight_error' | 'failed' | 'not_flown' | 'restricted' | 'canceled' | 'dismissed'; error: string | null; preview: boolean; source?: string; launchAt?: number | null; retryAt?: number | null; manualConfirmation?: boolean | null; draftPhase?: 'unknown' | 'new' | 'legacyEntryUnopened' | 'requested' | 'formEntered' | 'reviewRequired'; attempt?: number; statusCheckError?: string | null; statusCheckedAt?: number | null; draftAbsentAt?: number | null; submissionCheck?: SubmissionCheck | null; weatherOverrideConfirmedAt?: number | null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
+export type FlightEvent = { id: string; observedAt: string; sourceHour?: string | null; potassium: number | null; pm25?: number | null; route?: string | null; name: string; status: 'countdown' | 'preparing' | 'review_pending' | 'ready' | 'submitting' | 'submitted' | 'uncertain' | 'flying' | 'paused' | 'completed' | 'flight_error' | 'failed' | 'not_flown' | 'restricted' | 'canceled' | 'dismissed'; error: string | null; preview: boolean; source?: string; launchAt?: number | null; retryAt?: number | null; manualConfirmation?: boolean | null; draftPhase?: 'unknown' | 'new' | 'legacyEntryUnopened' | 'requested' | 'formEntered' | 'reviewRequired'; attempt?: number; statusCheckError?: string | null; statusCheckedAt?: number | null; draftAbsentAt?: number | null; draftWaitDetail?: string | null; submissionCheck?: SubmissionCheck | null; weatherOverrideConfirmedAt?: number | null; weatherChecks?: WeatherCheck[]; resolvedAt?: number | null; flightTime?: FlightTime | null };
 export type HourDisposition = { assessment?: boolean; sync: boolean; at: number | null; task: string | null; title: string; detail: string };
-export type MonitorView = { dispositions?: Record<string, HourDisposition[]>; weather?: WeatherView; enabled: boolean; syncing: boolean; lastAttempt: string | null; lastSuccess: string | null; error: string | null; total: number; rows: HourRow[]; queryThrough: string | null; settings: WorkspaceSettings; flight: { waitingHour?: string | null; manualHourSubmitted?: boolean; threshold: number; delayMinutes?: number; attemptLimit?: number; event: FlightEvent | null; records?: FlightEvent[]; tasksClearedAt?: number | null; routes?: FlightRoute[]; selectedRoute?: string; routesSyncedAt?: number | null } };
+export type MonitorView = { healthIssues?: string[]; dispositions?: Record<string, HourDisposition[]>; weather?: WeatherView; enabled: boolean; syncing: boolean; lastAttempt: string | null; lastSuccess: string | null; error: string | null; total: number; rows: HourRow[]; queryThrough: string | null; settings: WorkspaceSettings; flight: { waitingHour?: string | null; nextDraftCheckAt?: number | null; manualHourSubmitted?: boolean; threshold: number; delayMinutes?: number; attemptLimit?: number; event: FlightEvent | null; records?: FlightEvent[]; tasksClearedAt?: number | null; routes?: FlightRoute[]; selectedRoute?: string; routesSyncedAt?: number | null } };
 export const siteLabels: Record<SiteHealth['state'], string> = { blocked: '等待插件', unchecked: '待验证', not_open: '待打开', ready: '已验证', login_required: '需登录', forbidden: '无访问权限', page_required: '需打开业务页', error: '检测异常' };
 export const hourTime = (value: string) => new Date(value.replace(' ', 'T') + '+08:00').getTime();
 export function noFlyPeriod(settings: WorkspaceSettings | undefined, now = Date.now()): NoFlyPeriod | undefined {
@@ -146,10 +146,19 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
       case 'review_pending':
       case 'ready': {
         const preview = event.preview || event.source === 'preview';
-        if (!preview && event.draftPhase === 'reviewRequired' && event.draftAbsentAt) {
+        const nextCheck = data.flight.nextDraftCheckAt;
+        const hour = (event.sourceHour || event.observedAt).slice(0, 16);
+        if (!preview && event.draftPhase === 'reviewRequired' && nextCheck != null) {
           const waiting = data.flight.waitingHour ? data.flight.waitingHour.slice(0, 16) + ' 的超标巡查正在等待。' : '';
-          return { title: '过期草稿 · 等待自动复核', tone: 'warning',
-            detail: waiting + '首次核查未找到「' + event.name + '」。再次完整核查仍无记录且没有提交迹象时，系统将自动归档并重新评估最新数据。' };
+          const schedule = nextCheck > now
+            ? '下次核查预计在 ' + new Date(nextCheck + 8 * 3600000).toISOString().slice(11, 19) + '（北京时间）。'
+            : '即将自动核查。';
+          const title = event.statusCheckError ? '巡查草稿 · 核查未完成' : event.draftAbsentAt ? '巡查草稿 · 等待自动复核' : '巡查草稿 · 正在自动核查';
+          const progress = event.statusCheckError || event.draftWaitDetail
+            ? '正在核查 ' + hour + ' 的计划。' + (event.statusCheckError || event.draftWaitDetail)
+            : event.draftAbsentAt ? '首次核查未找到 ' + hour + ' 的计划。复核仍无计划和提交记录时，系统将自动归档草稿并重新评估最新数据。'
+            : '正在核查 ' + hour + ' 的计划。连续两次确认无计划且无提交记录后，系统将自动归档草稿并重新评估最新数据。';
+          return { title, tone: 'warning', detail: [waiting, progress, schedule].filter(Boolean).join(' ') };
         }
         if (event.draftPhase === 'reviewRequired' && (preview || !data.flight.waitingHour)) {
           return { title: preview ? '填写演练 · 原草稿待核查' : '巡飞计划 · 正在核查原任务',
@@ -157,7 +166,6 @@ export function flightSummary(data: MonitorView | null, ready: boolean, now = Da
         }
         if (preview) return { title: '填写演练 · 已就绪', detail: '仅演练填写 · 不会提交起飞请求', tone: 'warning' };
         if (event.statusCheckError?.startsWith('司空平台天气阻飞：')) return { title: '无人机 · 司空天气阻飞', detail: event.statusCheckError, tone: 'warning' };
-        const hour = (event.sourceHour || event.observedAt).slice(0, 16);
         if (data.flight.waitingHour) {
           const waiting = data.flight.waitingHour.slice(0, 16);
           const reason = event.draftPhase === 'reviewRequired' ? event.error : null;

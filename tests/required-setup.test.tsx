@@ -23,27 +23,29 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); vi.unstubAllGlobals(); });
 
-it('blocks unknown status, missing or incompatible plugins, and each unverified website', async () => {
+it('blocks unknown status, missing or incompatible plugins, and an unverified monitoring source', async () => {
   await render(null);
   expect(document.querySelector('dialog[open]')).not.toBeNull();
-  for (const id of ['map', 'dji', 'sniff']) {
-    const state = ready(); state.sites.find(site => site.id === id)!.state = 'login_required';
-    await render(state);
-    expect(document.querySelector('dialog[open]')).not.toBeNull();
-    expect(document.querySelectorAll('.required-environment-list .health-row')).toHaveLength(4);
-  }
+  const state = ready(); state.sites[0].state = 'login_required';
+  await render(state);
+  expect(document.querySelector('dialog[open]')).not.toBeNull();
+  expect(document.querySelectorAll('.required-environment-list .health-row')).toHaveLength(4);
   await render({ ...ready(), pluginReady: false });
   expect(document.querySelector('dialog[open]')).not.toBeNull();
   await render({ ...ready(), pluginUpdateRequired: true });
   expect(document.querySelector('dialog[open]')).not.toBeNull();
-  const missing = ready(); missing.sites.pop(); await render(missing);
+  const missing = ready(); missing.sites.shift(); await render(missing);
   expect(document.querySelector('dialog[open]')).not.toBeNull();
 });
 
-it('automatically releases only after all checks pass and reopens on login loss', async () => {
+it('keeps monitoring visible for optional site outages, still gates monitoring login and updates', async () => {
   await render(null); await render(ready());
   expect(document.querySelector('dialog')).toBeNull();
-  const expired = ready(); expired.sites[1].state = 'login_required'; await render(expired);
+  const expired = ready(); expired.sites[1].state = 'login_required'; expired.sites[2].state = 'error'; await render(expired);
+  expect(document.querySelector('dialog')).toBeNull();
+  expect(document.body.textContent).toContain('司空未就绪');
+  expect(document.body.textContent).toContain('可飞未就绪');
+  expired.sites[0].state = 'login_required'; await render(expired);
   expect(document.querySelector('dialog[open]')).not.toBeNull();
   const cancel = new window.Event('cancel', { cancelable: true });
   await act(async () => { document.querySelector('dialog')!.dispatchEvent(cancel); });

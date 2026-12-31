@@ -504,6 +504,20 @@ mod tests {
         assert!(alert_message(&config, &id, "test").unwrap().is_none());
     }
 
+    #[test]
+    fn health_notifications_only_use_the_configured_admin() {
+        let mut config = dummy_config();
+        assert!(health_message(&config, &["test"]).unwrap().is_none());
+        config.alert_recipient = "admin@example.com".into();
+        for issues in [vec!["test"], vec![]] {
+            let mail = health_message(&config, &issues).unwrap().unwrap();
+            assert_eq!(mail.envelope().to().len(), 1);
+            assert_eq!(mail.envelope().to()[0].to_string(), "admin@example.com");
+            let wire = String::from_utf8(mail.formatted()).unwrap();
+            assert!(!wire.contains(&config.password) && !wire.contains(&config.recipients[0]));
+        }
+    }
+
     fn dummy_config() -> StoredEmailSettings {
         StoredEmailSettings {
             recipients: vec!["first@example.com".into()],
@@ -809,4 +823,28 @@ pub(crate) fn prepare_flight_alert(app: &tauri::AppHandle, id: &str, name: &str)
 }
 impl FlightAlert {
     pub(crate) async fn send(self) -> Result<(), String> { deliver(self.0, self.1, self.2).await }
+}
+
+fn health_message(config: &StoredEmailSettings, issues: &[&str]) -> Result<Option<Message>, String> {
+    if config.alert_recipient.is_empty() || config.password.is_empty() { return Ok(None); }
+    validate_address(&config.alert_recipient, "管理员")?;
+    let (subject, body) = if issues.is_empty() {
+        ("运行异常已解除", "上次汇总的运行异常已解除。请以司空任务记录为准，勿重复提交。".to_owned())
+    } else {
+        ("运行异常提醒", format!("当前持续异常如下。\n\n{}\n\n请查看客户端运行日志和司空任务状态，勿重复提交。", issues.join("\n")))
+    };
+    Message::builder()
+        .from(config.username.parse::<Mailbox>().map_err(|_| "发信地址无效")?)
+        .to(config.alert_recipient.parse::<Mailbox>().map_err(|_| "管理员邮箱无效")?)
+        .subject(format!("[泰州巡查] {subject}"))
+        .header(ContentType::TEXT_PLAIN)
+        .body(body).map(Some).map_err(|_| "无法构建运行告警邮件".into())
+}
+
+pub(crate) fn prepare_health_alert(app: &tauri::AppHandle, issues: &[&str]) -> Result<Option<FlightAlert>, String> {
+    let config = {
+        let _lock = CONFIG_LOCK.lock().map_err(|_| "邮件配置忙")?;
+        load_settings(&settings_path(app)?)?
+    };
+    Ok(health_message(&config, issues)?.map(|mail| FlightAlert(mail, config.username, config.password)))
 }

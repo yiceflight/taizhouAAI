@@ -1,5 +1,5 @@
-//! A missing plan never resolves a submission. Only a local automatic draft
-//! which never acquired the durable submission claim can be retired here.
+//! A missing plan never resolves an ambiguous submission. A reserved hour also
+//! requires an explicit stop receipt and remains consumed after draft cleanup.
 use super::*;
 use chrono::NaiveDateTime;
 
@@ -24,9 +24,37 @@ pub(super) fn eligible(db: &Connection, event: &Event, at: NaiveDateTime) -> Res
     let Ok(source) = parse(hour) else {
         return Ok(false);
     };
-    Ok(at - source >= dispatch::MAX_AGE
-        && setting(db, &format!("flight_handled:{hour}"))?.as_deref() == Some(&event.id)
-        && !submitted_for_hour(db, hour)?)
+    if setting(db, &format!("flight_handled:{hour}"))?.as_deref() != Some(&event.id) {
+        return Ok(false);
+    }
+    let claim = setting(db, &format!("flight_submission:{hour}"))?;
+    match (&event.submission_check, claim.as_deref()) {
+        (None, None) => {}
+        (Some(check), Some(owner))
+            if owner == event.id
+                && check.confirmed_stop()
+                && setting(db, "flight_click_until")?.as_deref() == Some("0") => {}
+        _ => return Ok(false),
+    }
+    if at - source >= dispatch::MAX_AGE {
+        return Ok(true);
+    }
+
+    // A queued hour can outlive a settings change or a corrected reading.
+    // Recompute the same signal used by dispatch before each check and commit.
+    let Some(waiting) = setting(db, "flight_waiting_hour")?.filter(|h| h.as_str() > hour) else {
+        return Ok(false);
+    };
+    if setting(db, "enabled")?.as_deref() == Some("false") || auto_handled_for_hour(db, &waiting)? {
+        return Ok(false);
+    }
+    let settings = crate::settings::read(db)?;
+    let rows = fresh_readings(db, &settings, at)?;
+    Ok(
+        dispatch::signal(&rows, &settings).is_some_and(|signal| signal.time == waiting)
+            && settings.no_fly_reason(at).is_none()
+            && settings.no_fly_reason(parse(&waiting)?).is_none(),
+    )
 }
 
 pub(super) fn verified_absence(result: &serde_json::Value, event: &Event) -> bool {
@@ -37,7 +65,17 @@ pub(super) fn verified_absence(result: &serde_json::Value, event: &Event) -> boo
         && result["checkedBothLists"] == true
         && result["noSubmissionClaim"] == true
         && result["planAbsent"] == true
-        && result["submitted"].as_bool() != Some(true)
+        && no_click_evidence(result)
+}
+
+pub(super) fn no_click_evidence(result: &serde_json::Value) -> bool {
+    result["taskId"].is_null()
+        && result["endedTask"].is_null()
+        && ["submitted", "clicked", "conflict"]
+            .iter()
+            .all(|key| result.get(*key).is_none_or(|v| v == false))
+        && result["attemptedAt"].is_null()
+        && result["clickedAt"].is_null()
         && result["flightTime"].is_null()
 }
 
@@ -63,9 +101,10 @@ pub(super) fn record_absence(
         .and_then(|first| ms.checked_sub(first));
     event.status_checked_at = Some(ms);
     event.status_check_error = None;
+    event.draft_wait_detail = None;
     let confirmed = matches!(elapsed, Some(60_000..=600_000));
     if confirmed {
-        let reason = "自动草稿已过期，客户端和插件均无提交记录，司空连续两次完整核查均未找到原计划，已自动结束本地处理";
+        let reason = "已确认未提交，司空连续两次完整核查均未找到原计划，已自动归档旧小时草稿";
         let hour = event.observed_at.clone();
         event.resolved_at = Some(ms);
         event.draft_absent_at = None;

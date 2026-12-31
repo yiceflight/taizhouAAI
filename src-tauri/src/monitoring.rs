@@ -61,6 +61,7 @@ struct Batch {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorView {
+    health_issues: Vec<&'static str>,
     enabled: bool,
     syncing: bool,
     last_attempt: Option<String>,
@@ -335,7 +336,14 @@ async fn sync_inner(
             persist(&mut db, batch, &from, &through, false, trigger_flight)?;
             persisted_range = true;
         }
-        if requested_range.is_none() { put(&db, "query_through", &end)?; }
+        if requested_range.is_none() {
+            let tx = db.transaction().map_err(|e| e.to_string())?;
+            put(&tx, "query_through", &end)?;
+            // Empty windows are also a successful scheduler pass. Partial batches
+            // and manual history reads must not mask a stalled automatic sync.
+            put(&tx, "last_auto_sync", &now().format(FORMAT).to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
         crate::runtime_log::record(
             app,
             "info",
@@ -368,6 +376,7 @@ async fn sync_inner(
 pub fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
+            let mut interval = 15 * 60;
             match database(&app).and_then(|db| setting(&db, "enabled")) {
                 Ok(value) if value.as_deref() != Some("false") => {
                     if app
@@ -375,9 +384,10 @@ pub fn start(app: tauri::AppHandle) {
                         .started
                         .load(Ordering::SeqCst)
                     {
+                        interval = 60;
                         match crate::readiness::require_monitoring(&app, true) {
                             Ok(()) => {
-                                let _ = sync(&app, true, None).await;
+                                if sync(&app, true, None).await.is_ok() { interval = 15 * 60; }
                             }
                             Err(error) => crate::runtime_log::record(
                                 &app,
@@ -389,17 +399,11 @@ pub fn start(app: tauri::AppHandle) {
                             ),
                         }
                     } else {
-                        crate::runtime_log::record(
-                            &app,
-                            "warning",
-                            "monitoring",
-                            "sync.skipped",
-                            "定时同步未执行：监测尚未启动",
-                            json!({}),
-                        );
+                        interval = 60;
                     }
                 }
                 Err(error) => {
+                    interval = 60;
                     crate::runtime_log::record(
                         &app,
                         "error",
@@ -419,7 +423,7 @@ pub fn start(app: tauri::AppHandle) {
                     json!({}),
                 ),
             }
-            tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }
     });
 }
@@ -443,6 +447,7 @@ pub fn get_monitoring(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     Ok(MonitorView {
+        health_issues: crate::flight::health::messages(&db).unwrap_or_default(),
         enabled: setting(&db, "enabled")?.as_deref() != Some("false"),
         syncing: monitor.busy.load(Ordering::SeqCst),
         last_attempt: monitor.last_attempt.lock().unwrap().clone(),
@@ -461,7 +466,7 @@ pub fn get_monitoring(
         },
         rows,
         query_through: setting(&db, "query_through")?,
-        flight: crate::flight::view(&db)?,
+        flight: app.state::<crate::flight::Flight>().monitor_view(&db)?,
         weather: crate::weather::view(&app),
         settings: crate::settings::read(&db)?,
     })

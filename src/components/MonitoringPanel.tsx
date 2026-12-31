@@ -229,10 +229,10 @@ export function MonitoringPanel({ data, busy, ready, flightReady = ready, starte
       </div>
       <div className="task-policy-note"><span aria-hidden="true">i</span><p>{`执行流程：同步数据并生成超标任务 → 倒计时 ${settings.takeoffDelayMinutes} 分钟 → 填写巡查计划 → 核对 30 秒 → 自动提交起飞请求。`} 自动任务须在来源整点后 3 小时内提交，禁飞时段不提交起飞请求。天气用于任务记录和风向选线，是否允许起飞由大疆后台决定。</p></div>
       {pending && plan && <div className="task-details-copy"><p>{plan.name} · {plan.observedAt.slice(0, 16)}（北京时间）</p>{plan.sourceHour && <p>绑定小时数据：{plan.sourceHour.slice(0, 16)}（北京时间）</p>}
-        {(plan.status === 'uncertain' || plan.retryAt) && plan.error && <details><summary>查看原始回执</summary><p>{plan.error}</p></details>}
+        {(plan.status === 'uncertain' || plan.retryAt || data?.flight.nextDraftCheckAt != null) && plan.error && <details><summary>查看原始回执</summary><p>{plan.error}</p></details>}
       </div>}
       {pending && plan && !plan.preview && ['review_pending', 'ready', 'submitted', 'uncertain', 'flying', 'paused'].includes(plan.status) && <div className="task-details-copy" role="status">
-        {plan.statusCheckedAt ? <p>最近核查：{new Date(plan.statusCheckedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {plan.statusCheckError ? '核查未完成' : plan.draftAbsentAt ? '首次核查未找到原计划，等待自动复核' : plan.status === 'uncertain' ? '已读取司空任务，起飞结果仍待核查' : '已更新任务状态'}</p> : <p>尚未取得司空状态核查结果。</p>}
+        {plan.statusCheckedAt ? <p>最近核查：{new Date(plan.statusCheckedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {plan.statusCheckError ? '核查未完成' : plan.draftWaitDetail || (plan.draftAbsentAt ? '首次核查未找到原计划' : plan.status === 'uncertain' ? '已读取司空任务，起飞结果仍待核查' : '已更新任务状态')}</p> : <p>尚未取得司空状态核查结果。</p>}
         {plan.statusCheckError && <p>司空核查：{plan.statusCheckError}</p>}
         {check && <>
           <p>核查开始于 {new Date(check.since).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间） · {check.clickedAt ? '已记录点击确定' : check.attemptedAt ? '插件已尝试提交，点击结果未知' : '尚无点击回执'}</p>

@@ -7,6 +7,7 @@ export async function airinsChart(job) {
   const normalize = text => (text || '').normalize('NFKC').replace(/\s/g, '');
   const busy = () => first('.rendering-mask,.el-loading-mask,.image-preview-dialog');
   const pause = () => new Promise(resolve => setTimeout(resolve, 250));
+  const missingCanvas = '可飞 PM2.5 曲线画布尚未加载';
   // The expanded chart is mounted separately from the map's parameter cards.
   // Vue can replace its selector and canvas as the selected channel changes.
   function readPanel() {
@@ -21,15 +22,16 @@ export async function airinsChart(job) {
     else if (metric !== 'PM2.5') pending = '可飞当前图表不是 PM2.5，当前参数为 ' + metric;
     else if (!unit) pending = '可飞 PM2.5 曲线单位尚未加载';
     else if (normalize(unit.textContent).replace(/[()]/g, '') !== 'μg/m3') pending = '可飞 PM2.5 曲线单位不匹配，当前为 ' + unit.textContent.trim();
-    else if (!chart || !first('canvas', chart)) pending = '可飞 PM2.5 曲线画布尚未加载';
+    else if (!chart || !first('canvas', chart)) pending = missingCanvas;
     return { panel, selector, metric, chart, pending };
   }
   if (job.phase === 'prepare') {
-    let reason, nextClick = 0;
-    for (let tick = 0; tick < 80; tick++, await pause()) {
-      if (busy()) { reason = '可飞地图预览或加载遮罩尚未关闭'; continue; }
+    let reason, nextClick = 0, missingTicks = 0;
+    for (let tick = 0; tick < (job.resized ? 48 : 80); tick++, await pause()) {
+      if (busy()) { missingTicks = 0; reason = '可飞地图预览或加载遮罩尚未关闭'; continue; }
       const { panel, selector, metric, pending } = readPanel();
       reason = pending;
+      missingTicks = pending === missingCanvas ? missingTicks + 1 : 0;
       if (!panel) {
         const toggle = first('button.charts-show-control-btn');
         if (tick >= nextClick && toggle && !toggle.disabled && !toggle.matches('.active,.disabled-btn') && first('.history-charts canvas')) {
@@ -41,6 +43,9 @@ export async function airinsChart(job) {
       const dismiss = first('.chart-keyboard-guide__dismiss');
       if (dismiss) { dismiss.click(); reason = '可飞曲线操作提示尚未关闭'; continue; }
       if (!pending) return { prepared: true };
+      // A narrow viewport can prevent mounting the canvas altogether, before
+      // the normal screenshot bounds check has a chance to run.
+      if (missingTicks >= 8 && !job.resized) return { needsReflow: true };
       if (!metric || metric === 'N/A' || metric === 'PM2.5') continue;
       const menu = document.getElementById(selector.getAttribute('aria-controls')) || first('.extend-chart-sensor-dropdown');
       const item = [...(menu?.querySelectorAll('[role="menuitem"]') || [])].find(el => visible(el) && normalize(el.textContent) === 'PM2.5');
@@ -52,20 +57,22 @@ export async function airinsChart(job) {
         nextClick = tick + 8;
       }
     }
-    throw new Error(reason);
+    if (!job.allowMissingCanvas || !job.resized || reason !== missingCanvas || missingTicks < 8) throw new Error(reason);
   }
   const { panel, chart, pending } = readPanel();
-  if (pending) throw new Error(pending);
+  const noCanvas = job.phase === 'prepare' && pending === missingCanvas;
+  if (pending && !noCanvas) throw new Error(pending);
   const times = [...panel.querySelectorAll('.charts-info .time span')].map(el => Date.parse(el.textContent.trim().replace(' ', 'T') + '+08:00'));
   const countRow = [...(panel.closest('.charts-expand') || document).querySelectorAll('.task-info-item')].find(el => visible(el) && el.querySelector('.item-label')?.textContent.trim() === '数据量');
   const count = Number(countRow?.querySelector('.item-val')?.textContent.replace(/,/g, '').trim());
-  const extrema = [...panel.querySelectorAll('.charts-info > span')].map(el => Number(el.textContent.trim()));
+  const extrema = [...panel.querySelectorAll('.charts-info > span')].map(el => Number(el.textContent.trim() || NaN));
   if (times.length !== 2 || times[0] !== job.startTime || times[1] !== job.endTime || count !== job.pointCount
       || extrema.length !== 2 || !extrema.every(Number.isFinite) || Math.abs(extrema[0] - job.maximum) > 0.11 || Math.abs(extrema[1] - job.minimum) > 0.11) {
     throw new Error('可飞图表时段、点数或浓度与本航次原始采样不一致');
   }
   if (first('.chart-keyboard-guide')) throw new Error('可飞曲线操作提示尚未关闭');
   if (document.fonts?.status === 'loading' || busy()) throw new Error('可飞图表仍在加载');
+  if (noCanvas) return { verifiedWithoutCanvas: true };
   const box = panel.getBoundingClientRect();
   if (box.width < 500 || box.height < 150 || box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) throw new Error('可飞曲线显示区域不完整，请放大浏览器窗口');
   const clip = {x: Math.floor(box.left + scrollX), y: Math.floor(box.top + scrollY), width: Math.floor(box.width), height: Math.floor(box.height), scale: 1};
@@ -75,7 +82,7 @@ export async function airinsChart(job) {
   return {clip, signature};
 }
 
-export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () => globalThis.chrome?.tabs) {
+export async function captureAirinsChart(debuggerApi, tabId, air, {allowMissingCanvas = false} = {}) {
   const times = air.points.map(p => p.time), values = air.points.map(p => p.pm25).filter(v => Number.isFinite(v));
   if (!values.length) throw new Error('可飞 PM2.5 无有效数值，无法核对图表');
   const expected = {missionId: air.missionId, startTime: Math.min(...times), endTime: Math.max(...times), pointCount: times.length,
@@ -90,8 +97,13 @@ export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () =
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('可飞图表截图超时')), remaining); }),
     ]); } finally { clearTimeout(timer); }
   };
+  let resized = false;
+  const reflow = async () => {
+    resized = true;
+    await command('Emulation.setDeviceMetricsOverride', {width: 1600, height: 900, deviceScaleFactor: 1, mobile: false});
+  };
   const inspect = async phase => {
-    const response = await command('Runtime.evaluate', {expression: `(${airinsChart.toString()})(${JSON.stringify({...expected, phase})})`, awaitPromise:true, returnByValue:true});
+    const response = await command('Runtime.evaluate', {expression: `(${airinsChart.toString()})(${JSON.stringify({...expected, phase, resized, allowMissingCanvas})})`, awaitPromise:true, returnByValue:true});
     if (response.exceptionDetails || !response.result?.value) throw new Error(response.exceptionDetails?.exception?.description || '可飞图表读取失败');
     return response.result.value;
   };
@@ -105,7 +117,7 @@ export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () =
   const tabsCall = promise => Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), 2500))]).catch(() => null);
   let previous;
   const focus = async () => {
-    const tabsApi = getTabs?.();
+    const tabsApi = globalThis.chrome?.tabs;
     if (!tabsApi) return;
     const tab = await tabsCall(tabsApi.get(tabId));
     if (!tab) return;
@@ -114,16 +126,26 @@ export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () =
     if (!tab.active) await tabsCall(tabsApi.update(tabId, {active:true}));
   };
   const restore = async () => {
-    const tabsApi = getTabs?.();
+    const tabsApi = globalThis.chrome?.tabs;
     if (!tabsApi || !previous) return;
     const old = await tabsCall(tabsApi.get(previous.id));
     if (old) await tabsCall(tabsApi.update(old.id, {active:true}));
   };
+  const prepare = async () => {
+    let state = await inspect('prepare');
+    if (state.needsReflow && !resized) {
+      await reflow();
+      state = await inspect('prepare');
+    }
+    if (allowMissingCanvas && resized && state.verifiedWithoutCanvas) {
+      return {...expected, method:'airins-verified-no-canvas', sourceChannel:'ad_9', capturedAt:Date.now(), width:0, height:0, dataUrl:''};
+    }
+  };
   await focus();
-  let resized = false;
   try {
     await command('Emulation.setFocusEmulationEnabled', {enabled:true});
-    await inspect('prepare');
+    const verified = await prepare();
+    if (verified) return verified;
     let plan, last, stable = 0, lastError, reselected = false;
     for (let i = 0; i < 48 && Date.now() < deadline; i++) {
       await new Promise(resolve => setTimeout(resolve, 250));
@@ -138,11 +160,11 @@ export async function captureAirinsChart(debuggerApi, tabId, air, getTabs = () =
         // The site's fixed-width sidebar can leave less than 500px for the
         // curve. Resize only this disposable tab and let the chart reflow.
         if (/显示区域不完整/.test(e.message) && !resized) {
-          resized = true;
-          await command('Emulation.setDeviceMetricsOverride', {width: 1600, height: 900, deviceScaleFactor: 1, mobile: false});
-        } else if (/面板尚未展开|当前参数为|操作提示/.test(e.message) && !reselected) {
+          await reflow();
+        } else if (/面板尚未展开|当前参数为|操作提示|曲线画布尚未加载/.test(e.message) && !reselected) {
           reselected = true;
-          await inspect('prepare');
+          const verified = await prepare();
+          if (verified) return verified;
         }
       }
     }

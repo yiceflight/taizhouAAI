@@ -2,7 +2,7 @@ import type { WeatherCheck } from './weather';
 export type Mission = { missionId:number; missionName:string; startTime:number; endTime:number; geoLocation:string };
 export type CollectedFlight = {
   id: number; mission: Mission; localEventId: string | null; withoutAirData: boolean;
-  pointCount: number; pm25AllZero: boolean; folder: string; photos: string[];
+  pointCount: number; pm25AllZero: boolean; chartWarning?: string | null; folder: string; photos: string[];
 };
 export type FlightSummary = { withoutAirData?:boolean; localEventId?:string|null; id:string;createdAt:number;title:string;path:string;photoCount:number;issueCount?:number|null;pointCount:number;warning:string;mission?:Mission|null;airUrl?:string;mediaUrl?:string };
 export type FlightTime = { startTime: number; endTime: number; durationMs: number; source: 'dji-plan'; precision: 'minute' };

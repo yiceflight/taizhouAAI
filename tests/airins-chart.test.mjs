@@ -143,3 +143,57 @@ test('a clipped chart reflows without relying on detail cards that disappear aft
   assert.equal(calls.filter(m => m === 'Emulation.setDeviceMetricsOverride').length, 1);
   assert.deepEqual(calls.slice(-2), ['Emulation.clearDeviceMetricsOverride', 'Emulation.setFocusEmulationEnabled']);
 });
+
+function missingCanvasFixture({ recover = false } = {}) {
+  const f = fixture();
+  const calls = [];
+  let resized = false;
+  f.context.setTimeout = cb => cb();
+  f.document.querySelector('canvas').getClientRects = () => recover && resized ? [{}] : [];
+  const api = {sendCommand: async (_, method, params) => {
+    calls.push(method);
+    if (method === 'Runtime.evaluate') {
+      try { return {result: {value: await vm.runInNewContext(params.expression, f.context)}}; }
+      catch (error) { return {exceptionDetails: {exception: {description: String(error)}}}; }
+    }
+    if (method === 'Emulation.setDeviceMetricsOverride') resized = true;
+    if (method === 'Page.captureScreenshot') {
+      const bytes = Buffer.alloc(24);
+      bytes.writeUInt32BE(0x89504e47, 0); bytes.writeUInt32BE(0x49484452, 12);
+      bytes.writeUInt32BE(900, 16); bytes.writeUInt32BE(250, 20);
+      return {data: bytes.toString('base64')};
+    }
+    return {};
+  }};
+  const air = {missionId: 123, points: [{time: start, pm25: 11}, {time: end, pm25: 133}]};
+  return {document: f.document, calls, capture: options => captureAirinsChart(api, 7, air, options)};
+}
+
+test('reflows a missing canvas during preparation and archives the recovered chart', async () => {
+  const f = missingCanvasFixture({recover: true});
+  const result = await f.capture({allowMissingCanvas: true});
+  assert.equal(result.method, 'airins-page-screenshot');
+  assert.ok(result.dataUrl.startsWith('data:image/png;base64,'));
+  assert.equal(f.calls.filter(x => x === 'Emulation.setDeviceMetricsOverride').length, 1);
+  assert.deepEqual(f.calls.slice(-2), ['Emulation.clearDeviceMetricsOverride', 'Emulation.setFocusEmulationEnabled']);
+});
+
+test('persistent missing canvas is explicit and requires an opted-in client and verified chart labels', async () => {
+  const f = missingCanvasFixture();
+  const result = await f.capture({allowMissingCanvas: true});
+  assert.equal(result.method, 'airins-verified-no-canvas');
+  assert.equal(result.dataUrl, '');
+  assert.equal(result.pointCount, 2);
+  assert.ok(f.calls.includes('Emulation.setDeviceMetricsOverride'));
+  assert.ok(!f.calls.includes('Page.captureScreenshot'));
+  assert.deepEqual(f.calls.slice(-2), ['Emulation.clearDeviceMetricsOverride', 'Emulation.setFocusEmulationEnabled']);
+  await assert.rejects(missingCanvasFixture().capture(), /画布尚未加载/);
+  for (const [selector, value, error] of [
+    ['.item-val', '3', /不一致/], ['.charts-info > span', '134', /不一致/],
+    ['.time span', '2026-10-25 09:00:00', /不一致/], ['.unit-check', 'mg/m³', /单位/],
+  ]) {
+    const mismatch = missingCanvasFixture();
+    mismatch.document.querySelector(selector).textContent = value;
+    await assert.rejects(mismatch.capture({allowMissingCanvas: true}), error);
+  }
+});

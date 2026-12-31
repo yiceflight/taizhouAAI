@@ -29,6 +29,7 @@ pub struct Preview {
     without_air_data: bool,
     point_count: usize,
     pm25_all_zero: bool,
+    chart_warning: Option<&'static str>,
     folder: String,
     photos: Vec<String>,
 }
@@ -61,6 +62,7 @@ impl ReportBuilder {
             without_air_data: data.without_air_data,
             point_count: data.air.points.len(),
             pm25_all_zero: all_zero,
+            chart_warning: air_chart::archive_warning(&data.air),
             folder: data.media.folder.clone(),
             photos: data.media.files.clone(),
         };

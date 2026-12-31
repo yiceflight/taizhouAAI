@@ -1039,7 +1039,7 @@ pub async fn collect_flight_report(
             let value = read(
                 req.sniff_session.clone().ok_or("请选择可飞页面")?,
                 req.sniff_tab_id.ok_or("请选择可飞页面")?,
-                json!({"type":"flight-airins","missionId":req.mission.mission_id,"captureChart":true,"chunkMapOriginal":true}),
+                json!({"type":"flight-airins","missionId":req.mission.mission_id,"captureChart":true,"chunkMapOriginal":true,"allowMissingCanvas":true}),
             ).await?;
             serde_json::from_value(value).map_err(|e| format!("可飞格式错误：{e}"))?
         };
@@ -1062,6 +1062,10 @@ pub async fn collect_flight_report(
                 Ok::<_, String>(air)
             }).await.map_err(|e| e.to_string())??
         };
+        if let Some(warning) = air_chart::archive_warning(&air) {
+            crate::runtime_log::record(&app, "warning", "report", "airins.chart_canvas_missing", warning,
+                json!({"missionId":air.mission_id,"pointCount":air.points.len()}));
+        }
         report("正在核对司空航次与媒体目录，工作页繁忙时最多排队 2 分钟…");
         let media = if req.no_media {
             // A missing media folder is not evidence of zero photos. Only an exact
@@ -1919,13 +1923,11 @@ fn persist_flight_report(
             issue_count: Some(high_temperature_groups(data)?.len()),
             issue_number: Some(issue_number),
             point_count: data.air.points.len(),
-            warning: if data.without_air_data {
-                "本报告未收录可飞采样数据".into()
-            } else if stats.as_ref().is_some_and(|s| s.max == 0.0) {
-                "PM2.5 全部为 0，请核查传感器".into()
-            } else {
-                String::new()
-            },
+            warning: [
+                data.without_air_data.then_some("本报告未收录可飞采样数据"),
+                stats.as_ref().is_some_and(|s| s.max == 0.0).then_some("PM2.5 全部为 0，请核查传感器"),
+                air_chart::archive_warning(&data.air),
+            ].into_iter().flatten().collect::<Vec<_>>().join("。"),
             air_url: data.air.url.clone(),
             media_url: data.media.url.clone(),
         };
@@ -1937,7 +1939,8 @@ fn persist_flight_report(
             "runtimeTemplateSha256": evidence::digest(TEMPLATE),
             "templateSha256": "25aa8b8df042c1f4577fc3ba0a19712dabd5a88543ff24abc75ec09c0c30b141",
             "generatorVersion": "flight-standard-20261109-v2", "issueNumber": issue_number, "statistics": ["maximum", "arithmetic-mean"],
-            "airinsChartIncluded": data.air.chart.is_some(),
+            "airinsChartIncluded": data.air.chart.as_ref().is_some_and(|chart| !chart.missing_canvas()),
+            "airinsChartWarning": air_chart::archive_warning(&data.air),
             "windowStart": data.mission.start_time, "windowEnd": data.mission.end_time,
             "windowInclusive": true, "rawPointCount": data.air.points.len(),
             "flightPointCount": data.air.points.iter().filter(|p| during_flight(&data.mission,p)).count(),

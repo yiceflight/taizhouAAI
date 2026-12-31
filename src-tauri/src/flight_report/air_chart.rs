@@ -41,6 +41,18 @@ pub struct AirMap {
 pub struct MapCrop { pub x: i64, pub y: i64, pub width: i64, pub height: i64 }
 
 pub(super) const PM25_MAP_METHOD: &str = "airins-pm25-card-export-v2";
+const VERIFIED_NO_CANVAS: &str = "airins-verified-no-canvas";
+
+impl AirChart {
+    pub(super) fn missing_canvas(&self) -> bool {
+        self.method == VERIFIED_NO_CANVAS
+    }
+}
+
+pub(super) fn archive_warning(air: &AirData) -> Option<&'static str> {
+    air.chart.as_ref().filter(|c| c.missing_canvas()).map(|_|
+        "可飞 PM2.5 曲线画布未加载，未归档曲线截图。报告保留采样数据和轨迹图。")
+}
 
 impl AirMap {
     fn verify_pm25_capture(&self, mission_id: u64) -> Result<(), String> {
@@ -109,18 +121,22 @@ pub(super) fn prepare_report_map(air: &mut AirData) -> Result<bool, String> {
 pub fn validate(air: &AirData) -> Result<(), String> {
     let Some(chart) = &air.chart else { return Ok(()) };
     let values: Vec<_> = air.points.iter().filter_map(|p| p.pm25).collect();
-    if chart.method != "airins-page-screenshot" || chart.source_channel != "ad_9"
+    if chart.source_channel != "ad_9"
         || chart.mission_id != air.mission_id || chart.point_count != air.points.len()
         || Some(chart.start_time) != air.points.iter().map(|p| p.time).min()
         || Some(chart.end_time) != air.points.iter().map(|p| p.time).max()
         || values.is_empty() || chart.maximum != values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
         || chart.minimum != values.iter().copied().fold(f64::INFINITY, f64::min)
-        || chart.captured_at < chart.end_time || chart.width < 500 || chart.height < 150
-        || chart.width > 10000 || chart.height > 10000 || chart.width * chart.height > 20000000
+        || chart.captured_at < chart.end_time
     { return Err("可飞 PM2.5 截图与本航次采样不匹配".into()); }
-    let (bytes, _) = decode_image(&chart.data_url)?;
-    if image_dimensions(&bytes)? != (chart.width, chart.height) {
-        return Err("可飞 PM2.5 截图尺寸不匹配".into());
+    if chart.missing_canvas() {
+        if chart.map.is_none() || !chart.data_url.is_empty() || (chart.width, chart.height) != (0, 0) {
+            return Err("可飞曲线缺失标记与轨迹图或截图资料不一致".into());
+        }
+    } else if chart.method != "airins-page-screenshot" || !(500..=10000).contains(&chart.width)
+        || !(150..=10000).contains(&chart.height) || chart.width * chart.height > 20000000
+        || image_dimensions(&decode_image(&chart.data_url)?.0)? != (chart.width, chart.height) {
+        return Err("可飞 PM2.5 截图格式或尺寸不匹配".into());
     }
     if let Some(map) = &chart.map {
         map.verify_pm25_capture(air.mission_id)?;
@@ -148,8 +164,10 @@ pub fn validate(air: &AirData) -> Result<(), String> {
 
 pub fn archive(air: &AirData, root: &Path) -> Result<(), String> {
     if let Some(chart) = &air.chart {
-        let (bytes, ext) = decode_image(&chart.data_url)?;
-        fs::write(root.join(format!("airins-pm25-chart.{ext}")), bytes).map_err(|e| e.to_string())?;
+        if !chart.missing_canvas() {
+            let (bytes, ext) = decode_image(&chart.data_url)?;
+            fs::write(root.join(format!("airins-pm25-chart.{ext}")), bytes).map_err(|e| e.to_string())?;
+        }
         if let Some(map) = &chart.map {
             fs::write(root.join("airins-pm25-map.png"), decode_image(&map.data_url)?.0).map_err(|e| e.to_string())?;
             fs::write(root.join("airins-pm25-map-original.png"),
@@ -207,6 +225,30 @@ mod tests {
         });
     }
 
+    #[test]
+    fn missing_canvas_requires_valid_samples_and_map_and_is_not_reused() {
+        let mut data = sample();
+        let chart = data.air.chart.as_mut().unwrap();
+        let original = decode_image(&chart.data_url).unwrap().0;
+        chart.method = VERIFIED_NO_CANVAS.into();
+        chart.width = 0;
+        chart.height = 0;
+        chart.data_url.clear();
+        assert!(validate(&data.air).is_err());
+        attach_exported_map(&mut data, &original);
+        validate(&data.air).unwrap();
+        let mut invalid = data.air.clone();
+        invalid.chart.as_mut().unwrap().maximum += 1.0;
+        assert!(validate(&invalid).is_err());
+        invalid = data.air.clone();
+        invalid.chart.as_mut().unwrap().map.as_mut().unwrap().mission_id += 1;
+        assert!(validate(&invalid).is_err());
+        invalid = data.air.clone();
+        invalid.chart.as_mut().unwrap().method = "airins-page-screenshot".into();
+        assert!(validate(&invalid).is_err());
+        assert_archived_report(&data, &original, None);
+    }
+
     fn assert_archived_report(data: &Collected, original: &[u8], qa_docx: Option<std::ffi::OsString>) {
         let root = tempfile::tempdir().unwrap();
         let png = super::super::tests::PNG;
@@ -214,7 +256,19 @@ mod tests {
         let dir = Path::new(&saved.path).parent().unwrap();
         let mut zip = zip::ZipArchive::new(fs::File::open(&saved.path).unwrap()).unwrap();
         assert!(zip.by_name("word/media/airins-pm25-chart.png").is_err());
-        assert!(!fs::read(dir.join("airins-pm25-chart.png")).unwrap().is_empty());
+        let settings: Value = serde_json::from_slice(&fs::read(dir.join("report-settings.json")).unwrap()).unwrap();
+        let chart_file = dir.join("airins-pm25-chart.png");
+        if data.air.chart.as_ref().unwrap().missing_canvas() {
+            assert!(!chart_file.exists());
+            assert_eq!(settings["airinsChartIncluded"], false);
+            assert!(saved.warning.contains("未归档曲线截图"));
+            assert_eq!(settings["airinsChartWarning"], saved.warning);
+            assert!(!saved.without_air_data && saved.point_count == 2);
+            assert!(cache::air(root.path(), &data.mission, i64::MAX).is_none());
+        } else {
+            assert!(!fs::read(chart_file).unwrap().is_empty());
+            assert_eq!(settings["airinsChartIncluded"], true);
+        }
         let mut embedded = Vec::new();
         zip.by_name("word/media/airins-pm25-map.png").unwrap().read_to_end(&mut embedded).unwrap();
         let map = data.air.chart.as_ref().unwrap().map.as_ref().unwrap();
@@ -225,6 +279,8 @@ mod tests {
         let mut doc = String::new();
         zip.by_name("word/document.xml").unwrap().read_to_string(&mut doc).unwrap();
         assert!(doc.contains("最高值") && doc.contains("48.0"));
+        let table = doc.rsplit_once("<w:tbl>").unwrap().1.split_once("</w:tbl>").unwrap().0;
+        assert!(table.contains("监测时间") && table.contains("09-22 07:01:21") && table.contains("65.0"));
         assert!(doc.contains("图3　可飞平台PM₂.₅浓度轨迹图"));
         assert!(doc.find("可飞平台PM₂.₅浓度轨迹图").unwrap() < doc.rfind("<w:tbl>").unwrap());
     }

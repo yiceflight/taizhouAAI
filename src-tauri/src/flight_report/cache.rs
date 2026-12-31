@@ -41,7 +41,9 @@ fn read(path: &Path) -> Option<Collected> {
 pub(super) fn air(root: &Path, mission: &Mission, now: i64) -> Option<AirData> {
     candidates(root, mission, "air").into_iter().find_map(|p| {
         let data = read(&p)?;
-        if !same_flight(&data.mission, mission) || data.without_air_data || data.air.chart.as_ref().is_none_or(|c| c.map.is_none()) { return None; }
+        // Regenerating a report should give the platform another chance to render the curve.
+        if !same_flight(&data.mission, mission) || data.without_air_data
+            || data.air.chart.as_ref().is_none_or(|c| c.map.is_none() || c.missing_canvas()) { return None; }
         let candidate = air_only(mission, data.air);
         validate(&candidate, now).ok()?;
         Some(candidate.air)
@@ -84,6 +86,7 @@ fn write(root: &Path, mission: &Mission, data: &impl Serialize, kind: &str) -> R
 pub(super) fn store_air(root: &Path, mission: &Mission, air: &AirData, now: i64) -> Result<(), String> {
     let data = air_only(mission, air.clone());
     validate(&data, now)?;
+    if air.chart.as_ref().is_some_and(|c| c.missing_canvas()) { return Ok(()); }
     write(root, &data.mission, &data, "air")
 }
 pub(super) fn store_photos(root: &Path, data: &Collected) -> Result<(), String> {

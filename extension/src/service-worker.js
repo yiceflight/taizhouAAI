@@ -207,7 +207,7 @@ async function captureOnce(tabId, job) {
           if (!previousTab || previousTab.id !== targetTabId) await tabsCall(chrome.tabs.update(targetTabId, {active:true}));
           // Expanding the curve closes the mission detail cards used to select the map layer.
           const map = await captureAirinsMap(chrome.debugger, targetTabId, data.missionId, data.points);
-          data.chart = await captureAirinsChart(chrome.debugger, targetTabId, data);
+          data.chart = await captureAirinsChart(chrome.debugger, targetTabId, data, {allowMissingCanvas: job.allowMissingCanvas === true});
           data.chart.map = job.chunkMapOriginal
             ? await sendAirinsMap(map, (offset, chunk) => post('image-chunk', { id: job.id, offset, chunk }))
             : { ...map, dataUrl: map.originalDataUrl }; // Older clients require both fields.

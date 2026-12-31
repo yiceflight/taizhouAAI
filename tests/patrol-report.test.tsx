@@ -48,6 +48,17 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); vi.unstubAllGlobals(); });
 describe('task-owned reports', () => {
+  it('shows a missing archive screenshot in the history and preview without disabling Word export', async () => {
+    const chartWarning = '可飞 PM2.5 曲线画布未加载，未归档曲线截图。报告保留采样数据和轨迹图。';
+    reports = [{ ...saved(), warning: chartWarning }];
+    await render();
+    expect(document.querySelector('tbody')?.textContent).toContain(chartWarning);
+    await click('生成报告');
+    ipc.invoke.mockResolvedValueOnce({ id: 32, mission: second, pointCount: 2, folder: 'Immediate-Media', photos: [], chartWarning });
+    await click('自动匹配并读取资料');
+    expect(document.querySelector('dialog')?.textContent).toContain(chartWarning);
+    expect(button('生成并保存 Word 快报').disabled).toBe(false);
+  });
   it('only fetches the selected preview on demand and never echoes image bytes into save', async () => {
     await render(); await click('生成报告');
     const preview = { id: 32, mission: second, pointCount: 10, folder: 'Immediate-Media', photos: ['thermal.jpeg', 'visible.jpeg'] };

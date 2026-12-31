@@ -65,10 +65,14 @@ function executionStatus(task: PatrolTask, localState: ReturnType<typeof localFl
 }
 function taskRemarks(task: PatrolTask, appTask: boolean, status: { label: string }): string[] {
   const { localEvent, djiTask, report } = task;
-  if (!appTask) return [djiTask && djiTask.status !== '执行成功' ? `执行结果：${djiTask.status}` : report?.warning || '—'];
+  const warnings = report?.warning ? [report.warning] : [];
+  if (!appTask) {
+    if (djiTask && djiTask.status !== '执行成功') return [`执行结果：${djiTask.status}`, ...warnings];
+    return warnings.length ? warnings : ['—'];
+  }
   const reason = localEvent?.source === 'auto' ? 'K⁺/PM2.5 超标自动巡查' : localEvent?.source === 'preview' ? '填写演练' : '手动发起';
   const result = localEvent?.status === 'completed' || djiTask?.status === '执行成功' ? '成功' : localEvent?.error || localEvent?.statusCheckError || status.label;
-  return [`起飞原因：${reason}`, `起飞结果：${result}`];
+  return [`起飞原因：${reason}`, `起飞结果：${result}`, ...warnings];
 }
 
 function reportGenerationFailure(task: PatrolTask, error: unknown): string {
@@ -715,6 +719,7 @@ export function FlightReportPanel({ onSettings, onUnreadChange, onReportIssue, t
         {!selectedDji && !preview && <p className="notice warning">未找到当前项目的司空页面，请点击“打开媒体库”。已有司空计划页也可用于读取资料。</p>}
         {!withoutAirData && !selectedAir && !preview && <div className="notice warning">未找到可飞任务页面。<button className="text-button" disabled={busy} onClick={openAir}>打开可飞历史任务 ↗</button></div>}
         {!(withoutAirData ? mediaReady : ready) && !preview && <div className="notice warning">{withoutAirData ? '请登录司空媒体库，登录后会自动验证连接。' : '网站状态发生变化，请先恢复连接。'}<button className="text-button" disabled={busy} onClick={() => { closeBuilder(); onPrepare(); }}>重新检查环境</button></div>}
+        {preview?.chartWarning && <p className="notice warning" role="status">{preview.chartWarning}</p>}
         {preview && <>{preview.pm25AllZero && <p className="notice warning">PM2.5 有效读数全部为 0，请核查传感器。此提示也会保留在报告记录中。</p>}<FlightPhotos key={preview.id} preview={preview} /></>}
       </div>
       <div className="report-dialog-footer">
